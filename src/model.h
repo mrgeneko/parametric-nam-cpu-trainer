@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: MIT
+// ParametricA2 (param_train.py): 23 dilated layers with FiLM knob conditioning and a causal skip head.
+// All weights of one tier live in a flat float vector in ParametricA2.export_weights() order.
+#pragma once
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <vector>
+
+namespace pnam {
+
+constexpr int NL = 23;
+constexpr int HEAD_KERNEL = 16;
+constexpr int KERNEL[NL] = {6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 15, 15, 6, 6, 6, 6, 6, 6, 6};
+constexpr int DILATION[NL] = {1, 3, 7, 17, 41, 101, 239, 1, 3, 7, 17, 41, 101, 239, 1, 13, 1, 3, 7, 17, 41, 101, 239};
+
+// Samples of history one output sample depends on, including the head.
+int historyLength();
+
+struct Layout {
+	int C = 0, P = 0; // channels, knob count
+	size_t rech = 0, head = 0, total = 0;
+	struct Layer { size_t conv, convb, mix, l1, l1b, film, filmb; } l[NL];
+	Layout() = default;
+	Layout(int channels, int numParams);
+	// [offset, size) of each tensor, export order
+	std::vector<std::pair<size_t, size_t>> tensors() const;
+	// true for FiLM weights and biases (the boosted learning-rate group)
+	std::vector<char> filmMask() const;
+	// false for the last layer's l1x1, which never receives a gradient
+	std::vector<char> trainableMask() const;
+};
+
+// Given the model output y[0..T), returns the example's loss; if dy is non-null writes d(loss)/dy.
+using LossFn = std::function<double(const float* y, float* dy)>;
+
+// Per-thread working state of one tier for a fixed segment length. Zero history before the segment.
+class Tier {
+public:
+	virtual ~Tier() = default;
+	virtual size_t length() const = 0;
+	// forward only
+	virtual void forward(const float* weights, const float* audio, const float* knobs, float* y) = 0;
+	// forward + backward; adds d(loss)/d(weights) into grad (export order); y (optional) receives the output
+	virtual double step(const float* weights, const float* audio, const float* knobs, const LossFn& loss,
+	                    float* grad, float* y) = 0;
+};
+
+// channels must be 4 or 8
+std::unique_ptr<Tier> makeTier(const Layout& lo, size_t T);
+
+} // namespace pnam

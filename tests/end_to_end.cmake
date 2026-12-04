@@ -1,0 +1,28 @@
+# The quick end-to-end preset: tiny synthetic dataset -> data loading, training, validation, best tracking,
+# checkpoint, resume, export, and rendering the exported file. Takes seconds.
+file(REMOVE_RECURSE ${WORK})
+file(MAKE_DIRECTORY ${WORK})
+function(run)
+  execute_process(COMMAND ${ARGN} RESULT_VARIABLE r)
+  if(NOT r EQUAL 0)
+    message(FATAL_ERROR "failed (${r}): ${ARGN}")
+  endif()
+endfunction()
+run(${TOY} ${WORK}/data)
+set(ARGS --dataset ${WORK}/data --output ${WORK}/toy.param.nam --checkpoint-dir ${WORK}/ck
+    --batch-size 8 --crop-len 8192 --holdout-frac 0.2 --steps-per-epoch 10 --epochs 4)
+run(${TRAIN} ${ARGS})
+foreach(f toy.param.nam toy.best_full.param.nam toy.best_lite.param.nam toy.optimal.param.nam ck/metrics.csv
+        ck/latest.ckpt ck/best.ckpt ck/best_lite.ckpt)
+  if(NOT EXISTS ${WORK}/${f})
+    message(FATAL_ERROR "missing ${f}")
+  endif()
+endforeach()
+# resume (all epochs already done: loads the checkpoint and re-exports)
+run(${TRAIN} ${ARGS} --resume ${WORK}/ck/latest.ckpt)
+run(${RENDER} ${WORK}/toy.param.nam ${WORK}/data/sweep.wav ${WORK}/out_w8.wav)
+run(${RENDER} ${WORK}/toy.param.nam ${WORK}/data/sweep.wav ${WORK}/out_w4.wav --tier 4 --params 0.9,0.75)
+execute_process(COMMAND ${TRAIN} ${ARGS} --spectral-norm RESULT_VARIABLE r ERROR_QUIET)
+if(r EQUAL 0)
+  message(FATAL_ERROR "an unsupported option was accepted")
+endif()

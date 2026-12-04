@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: MIT
+// param_train.ParamDataset / FixedWindowVal / grouped_random_split.
+#pragma once
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "engine.h"
+#include "json.h"
+#include "mapped_file.h"
+#include "rng.h"
+
+namespace pnam {
+
+class Dataset {
+public:
+	static constexpr int HOLDOUT_BLOCKS = 8;
+	// dir holds sweep.wav, outputs.npy, params.csv, config.json
+	Dataset(const std::string& dir, long cropLen, double holdoutFrac, bool mmap);
+
+	Json config;                         // config.json
+	std::vector<std::string> paramNames; // config "knobs"
+	std::vector<float> input;            // sweep.wav
+	int numParams() const { return static_cast<int>(paramNames.size()); }
+	long numCombos() const { return static_cast<long>(knobs_.size() / paramNames.size()); }
+	long cropLen() const { return crop_; }
+	const float* knobs(long combo) const { return &knobs_[combo * paramNames.size()]; }
+	const float* output(long combo) const { return outputs_ + static_cast<size_t>(combo) * outLen_; }
+	long signalLength() const;          // usable samples: min(input, output row)
+	const std::vector<std::pair<long, long>>& holdoutBlocks() const { return holdout_; }
+	long drawTrainStart(NumpyRng& rng) const;
+	// copy one crop into slot e of the batch (zero-padded if the signal is shorter than the crop)
+	void fill(Batch& b, int e, long combo, long start) const;
+
+private:
+	long crop_;
+	std::vector<float> knobs_, loaded_;
+	std::unique_ptr<MappedFile> map_;
+	const float* outputs_ = nullptr;
+	size_t outRows_ = 0, outLen_ = 0;
+	std::vector<std::pair<long, long>> holdout_, gaps_;
+	std::vector<long> cum_;
+	void buildHoldout(double frac);
+};
+
+class FixedWindows {
+public:
+	FixedWindows(const Dataset& ds, uint64_t seed) : ds_(ds), seed_(seed) {}
+	long start(long combo, int pass);
+
+private:
+	const Dataset& ds_;
+	uint64_t seed_;
+	std::map<std::pair<long, int>, long> cache_;
+};
+
+struct Crop { long combo, start; };
+// The crops of one training epoch (param_train's RandomSampler with replacement, then a crop draw per item), in order.
+std::vector<Crop> planTrainEpoch(const Dataset& ds, const std::vector<long>& trainIdx, long items, TorchRng& torch,
+                                 NumpyRng& numpy);
+// One validation: `passes` passes over valIdx in batches; the partial batch is dropped unless it is the only one.
+// With `windows` null the crops are drawn afresh from the numpy stream.
+std::vector<std::vector<Crop>> planValidation(const Dataset& ds, const std::vector<long>& valIdx, long batch,
+                                              long passes, FixedWindows* windows, TorchRng& torch, NumpyRng& numpy);
+
+struct Split { std::vector<long> train, val; };
+// indices over [0, nSamples); index % nGroups is the knob combo
+Split groupedRandomSplit(long nSamples, long nGroups, double valSplit, uint64_t seed);
+
+// CSV with RFC 4180 quoting: rows of fields
+std::vector<std::vector<std::string>> parseCsv(const std::string& text);
+
+} // namespace pnam

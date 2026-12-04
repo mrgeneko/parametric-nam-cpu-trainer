@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: MIT
+#include "engine.h"
+
+#include <algorithm>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <pmmintrin.h>
+#include <xmmintrin.h>
+#endif
+
+namespace pnam {
+
+void flushDenormals() {
+#if defined(__x86_64__) || defined(_M_X64)
+	_MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
+	_mm_setcsr(_mm_getcsr() | 0x0040); // denormals-are-zero
+#elif defined(__aarch64__)
+	unsigned long long fpcr;
+	__asm__ __volatile__("mrs %0, fpcr" : "=r"(fpcr));
+	fpcr |= 1ULL << 24;
+	__asm__ __volatile__("msr fpcr, %0" : : "r"(fpcr));
+#endif
+}
+
+Engine::Engine(std::vector<Layout> tiers, int threads)
+    : lo_(std::move(tiers)), go_(std::max(1, threads) + 1), done_(std::max(1, threads) + 1) {
+	for (int i = 0; i < std::max(1, threads); i++) workers_.push_back(std::make_unique<Worker>());
+	for (auto& w : workers_) w->thread = std::thread([this, p = w.get()] { loop(*p); });
+}
+
+Engine::~Engine() {
+	stop_ = true;
+	go_.arrive_and_wait();
+	for (auto& w : workers_) w->thread.join();
+}
+
+void Engine::loop(Worker& wk) {
+	flushDenormals();
+	while (true) {
+		go_.arrive_and_wait();
+		if (stop_) break;
+		long i;
+		while ((i = next_.fetch_add(1)) < jobCount_) {
+			try {
+				job_(wk, i);
+			} catch (...) {
+				std::lock_guard<std::mutex> g(errorMutex_);
+				if (!error_) error_ = std::current_exception();
+			}
+		}
+		done_.arrive_and_wait();
+	}
+}
+
+void Engine::parallel(long count, std::function<void(Worker&, long)> job) {
+	job_ = std::move(job);
+	jobCount_ = count;
+	next_ = 0;
+	go_.arrive_and_wait();
+	done_.arrive_and_wait();
+	if (error_) {
+		auto e = error_;
+		error_ = nullptr;
+		std::rethrow_exception(e);
+	}
+}
+
+Tier& Engine::tier(Worker& wk, int i, long T) {
+	auto& slot = wk.tiers[{i, T}];
+	if (!slot) slot = makeTier(lo_[i], static_cast<size_t>(T));
+	return *slot;
+}
+
+std::vector<Target> Engine::prepare(const Batch& b, const LossConfig& cfg) {
+	std::vector<Target> t(b.B);
+	parallel(b.B, [&](Worker& wk, long e) { wk.loss.prepare(cfg, &b.target[e * b.T], b.T, t[e]); });
+	return t;
+}
+
+static double meanEnergy(const std::vector<Target>& t) {
+	double s = 0;
+	for (const auto& x : t) s += x.energy;
+	return s / static_cast<double>(t.size());
+}
+
+double Engine::step(const std::vector<std::vector<float>>& w, const Batch& b, const LossConfig& cfg,
+                    std::vector<std::vector<float>>& grad) {
+	const auto targets = prepare(b, cfg);
+	const double me = meanEnergy(targets);
+	const int NT = static_cast<int>(lo_.size()), P = lo_[0].P;
+	std::vector<std::vector<float>> g(static_cast<size_t>(NT) * b.B);
+	std::vector<double> loss(static_cast<size_t>(NT) * b.B, 0);
+	parallel(static_cast<long>(NT) * b.B, [&](Worker& wk, long task) {
+		const int i = NT - 1 - static_cast<int>(task / b.B); // widest tier first
+		const long e = task % b.B;
+		const size_t slot = static_cast<size_t>(i) * b.B + e;
+		g[slot].assign(lo_[i].total, 0.f);
+		LossFn fn = [&](const float* y, float* dy) {
+			return wk.loss.eval(cfg, y, b.T, targets[e], me, b.B, dy);
+		};
+		loss[slot] = tier(wk, i, b.T).step(w[i].data(), &b.audio[e * b.T], &b.knobs[e * P], fn, g[slot].data(),
+		                                   nullptr);
+	});
+	grad.resize(NT);
+	double total = 0;
+	for (int i = 0; i < NT; i++) {
+		grad[i].assign(lo_[i].total, 0.f);
+		for (int e = 0; e < b.B; e++) {
+			const size_t slot = static_cast<size_t>(i) * b.B + e;
+			for (size_t k = 0; k < lo_[i].total; k++) grad[i][k] += g[slot][k];
+			total += loss[slot];
+		}
+	}
+	return total;
+}
+
+EvalResult Engine::evaluate(const std::vector<std::vector<float>>& w, const Batch& b, const LossConfig& cfg) {
+	const auto targets = prepare(b, cfg);
+	const double me = meanEnergy(targets);
+	double rawMean = 0;
+	for (const auto& t : targets) rawMean += t.rawEnergy;
+	rawMean /= b.B;
+	const int NT = static_cast<int>(lo_.size()), P = lo_[0].P;
+	std::vector<double> loss(static_cast<size_t>(NT) * b.B, 0), esr(loss);
+	parallel(static_cast<long>(NT) * b.B, [&](Worker& wk, long task) {
+		const int i = static_cast<int>(task / b.B);
+		const long e = task % b.B;
+		std::vector<float> y(b.T);
+		tier(wk, i, b.T).forward(w[i].data(), &b.audio[e * b.T], &b.knobs[e * P], y.data());
+		loss[task] = wk.loss.eval(cfg, y.data(), b.T, targets[e], me, b.B, nullptr);
+		double num = 0;
+		for (long t = 0; t < b.T; t++) {
+			const double d = static_cast<double>(y[t]) - targets[e].raw[t];
+			num += d * d;
+		}
+		const double den = std::max(targets[e].rawEnergy, static_cast<double>(cfg.floor) * rawMean + 1e-12);
+		esr[task] = num / den;
+	});
+	EvalResult r;
+	r.loss.assign(NT, 0);
+	r.esr.assign(NT, 0);
+	for (int i = 0; i < NT; i++)
+		for (int e = 0; e < b.B; e++) {
+			r.loss[i] += loss[static_cast<size_t>(i) * b.B + e];
+			r.esr[i] += esr[static_cast<size_t>(i) * b.B + e] / b.B;
+		}
+	return r;
+}
+
+void Engine::forward(int i, const std::vector<float>& w, const Batch& b, std::vector<float>& out) {
+	const int P = lo_[i].P;
+	out.resize(static_cast<size_t>(b.B) * b.T);
+	parallel(b.B, [&](Worker& wk, long e) {
+		tier(wk, i, b.T).forward(w.data(), &b.audio[e * b.T], &b.knobs[e * P], &out[e * b.T]);
+	});
+}
+
+std::vector<float> Engine::render(int i, const std::vector<float>& w, const std::vector<float>& audio,
+                                  const std::vector<float>& knobs) {
+	const long n = static_cast<long>(audio.size());
+	const long hist = historyLength();
+	const long block = 32768, len = hist + block;
+	std::vector<float> out(n);
+	const long blocks = (n + block - 1) / block;
+	parallel(blocks, [&](Worker& wk, long k) {
+		const long start = k * block;           // first output sample of this block
+		const long from = start - hist;         // may be negative: zeros, as in a single causal pass
+		std::vector<float> x(len, 0.f), y(len);
+		for (long t = 0; t < len; t++) {
+			const long s = from + t;
+			if (s >= 0 && s < n) x[t] = audio[s];
+		}
+		// Blocks whose history reaches before the signal must start from the true zero state, which differs
+		// from feeding zeros through the biases. Run those from sample 0 instead.
+		if (from < 0) {
+			std::fill(x.begin(), x.end(), 0.f);
+			for (long t = 0; t < std::min(len, n); t++) x[t] = audio[t];
+			tier(wk, i, len).forward(w.data(), x.data(), knobs.data(), y.data());
+			for (long t = start; t < std::min(n, start + block); t++) out[t] = y[t];
+		} else {
+			tier(wk, i, len).forward(w.data(), x.data(), knobs.data(), y.data());
+			for (long t = start; t < std::min(n, start + block); t++) out[t] = y[t - from];
+		}
+	});
+	return out;
+}
+
+} // namespace pnam

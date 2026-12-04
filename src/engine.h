@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: MIT
+// Thread pool and batch-level operations. One example (per tier) is one task; per-example gradients are summed in a
+// fixed order, so results do not depend on the thread count or on scheduling.
+#pragma once
+#include <atomic>
+#include <barrier>
+#include <exception>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#include "loss.h"
+#include "model.h"
+
+namespace pnam {
+
+// batch of B segments of length T
+struct Batch {
+	int B = 0;
+	long T = 0;
+	std::vector<float> audio, target, knobs; // [B*T], [B*T], [B*P]
+};
+
+struct EvalResult {
+	std::vector<double> loss; // per tier: batch loss
+	std::vector<double> esr;  // per tier: mean per-example ESR (no pre-emphasis)
+};
+
+class Engine {
+public:
+	Engine(std::vector<Layout> tiers, int threads);
+	~Engine();
+	int threads() const { return static_cast<int>(workers_.size()); }
+	const std::vector<Layout>& layouts() const { return lo_; }
+
+	// Returns the loss summed over tiers; grad[i] is resized to tier i's weight count.
+	double step(const std::vector<std::vector<float>>& w, const Batch& b, const LossConfig& cfg,
+	            std::vector<std::vector<float>>& grad);
+	EvalResult evaluate(const std::vector<std::vector<float>>& w, const Batch& b, const LossConfig& cfg);
+	// forward of one tier over the batch
+	void forward(int tier, const std::vector<float>& w, const Batch& b, std::vector<float>& out);
+	// causal forward of one tier over audio of any length (same as one pass with zero history)
+	std::vector<float> render(int tier, const std::vector<float>& w, const std::vector<float>& audio,
+	                          const std::vector<float>& knobs);
+
+private:
+	struct Worker {
+		std::map<std::pair<int, long>, std::unique_ptr<Tier>> tiers;
+		LossWork loss;
+		std::thread thread;
+	};
+	std::vector<Layout> lo_;
+	std::vector<std::unique_ptr<Worker>> workers_;
+	std::barrier<> go_, done_;
+	std::function<void(Worker&, long)> job_;
+	long jobCount_ = 0;
+	std::atomic<long> next_{0};
+	bool stop_ = false;
+	std::mutex errorMutex_;
+	std::exception_ptr error_;
+
+	void parallel(long count, std::function<void(Worker&, long)> job);
+	void loop(Worker& wk);
+	Tier& tier(Worker& wk, int i, long T);
+	std::vector<Target> prepare(const Batch& b, const LossConfig& cfg);
+};
+
+// flush denormals to zero on the calling thread
+void flushDenormals();
+
+} // namespace pnam

@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: MIT
+#include "options.h"
+
+#include <cmath>
+#include <cstdlib>
+#include <functional>
+#include <map>
+#include <set>
+#include <stdexcept>
+
+namespace pnam {
+
+namespace {
+
+long toLong(const std::string& name, const std::string& v) {
+	char* end = nullptr;
+	errno = 0;
+	const long r = std::strtol(v.c_str(), &end, 10);
+	if (v.empty() || *end || errno) throw std::runtime_error(name + ": expected an integer, got '" + v + "'");
+	return r;
+}
+double toDouble(const std::string& name, const std::string& v) {
+	char* end = nullptr;
+	const double r = std::strtod(v.c_str(), &end);
+	if (v.empty() || *end || !std::isfinite(r)) throw std::runtime_error(name + ": expected a number, got '" + v + "'");
+	return r;
+}
+
+// options of param_train.py that this trainer does not implement
+const std::set<std::string> UNSUPPORTED = {
+    "--knob-boost",     "--spectral-norm",      "--lora-rank",      "--gamma-bound",       "--beta-bound",
+    "--output-limit",   "--cond-hidden",        "--per-tier-clip",  "--skip-nonfinite-grad",
+    "--rollback-factor", "--rollback-lr-scale", "--rollback-every", "--rollback-patience",
+    "--rollback-lr-recover", "--max-rollbacks", "--init-from",      "--freeze-tiers"};
+
+} // namespace
+
+Options parseOptions(const std::vector<std::string>& args) {
+	Options o;
+	std::map<std::string, std::function<void(const std::string&)>> valued;
+	std::map<std::string, std::function<void()>> flags;
+	auto str = [&](const char* n, std::string& d) { valued[n] = [&d](const std::string& v) { d = v; }; };
+	auto lng = [&](const char* n, long& d, bool* given = nullptr) {
+		valued[n] = [n, &d, given](const std::string& v) {
+			d = toLong(n, v);
+			if (given) *given = true;
+		};
+	};
+	auto dbl = [&](const char* n, double& d) { valued[n] = [n, &d](const std::string& v) { d = toDouble(n, v); }; };
+	str("--dataset", o.dataset);
+	str("--output", o.output);
+	str("-o", o.output);
+	str("--checkpoint-dir", o.checkpointDir);
+	str("--resume", o.resume);
+	str("--log-csv", o.logCsv);
+	str("--modeled-by", o.modeledBy);
+	str("--loss", o.loss);
+	lng("--epochs", o.epochs);
+	lng("--restart-period", o.restartPeriod);
+	lng("--restart-mult", o.restartMult);
+	lng("--restart-max-period", o.restartMaxPeriod, &o.restartMaxGiven);
+	dbl("--restart-decay", o.restartDecay);
+	lng("--stale-cycles", o.staleCycles, &o.staleCyclesGiven);
+	lng("--stale-epochs", o.staleEpochs, &o.staleEpochsGiven);
+	lng("--batch-size", o.batchSize);
+	dbl("--lr", o.lr);
+	dbl("--film-lr-mult", o.filmLrMult);
+	lng("--crop-len", o.cropLen);
+	lng("--steps-per-epoch", o.stepsPerEpoch);
+	lng("--repeats", o.repeats, &o.repeatsGiven);
+	dbl("--holdout-frac", o.holdoutFrac);
+	dbl("--val-split", o.valSplit);
+	dbl("--restart-lr-floor", o.restartLrFloor);
+	lng("--val-passes", o.valPasses);
+	dbl("--pre-emph", o.preEmph);
+	dbl("--esr-floor", o.esrFloor);
+	dbl("--mrstft-weight", o.mrstftWeight);
+	lng("--seed", o.seed);
+	dbl("--clip-norm", o.clipNorm);
+	lng("--threads", o.threads);
+	valued["--device"] = [](const std::string& v) {
+		if (v != "cpu" && v != "auto") throw std::runtime_error("--device " + v + ": this trainer runs on the CPU only");
+	};
+	valued["--amp"] = [](const std::string& v) {
+		if (v != "off") throw std::runtime_error("--amp " + v + ": mixed precision is not implemented");
+	};
+	valued["--widths"] = [](const std::string& v) {
+		std::set<long> w;
+		size_t a = 0;
+		while (a <= v.size()) {
+			size_t b = v.find(',', a);
+			if (b == std::string::npos) b = v.size();
+			if (b > a) w.insert(toLong("--widths", v.substr(a, b - a)));
+			a = b + 1;
+		}
+		if (w != std::set<long>{4, 8}) throw std::runtime_error("--widths " + v + ": only 4,8 is implemented");
+	};
+	flags["--fixed-val-windows"] = [&] { o.fixedValWindows = true; };
+	flags["--cycle-checkpoints"] = [&] { o.cycleCheckpoints = true; };
+	flags["--no-cycle-checkpoints"] = [&] { o.cycleCheckpoints = false; };
+	flags["--mmap"] = [&] { o.mmap = true; };
+	flags["--no-mmap"] = [&] { o.mmap = false; };
+	// these reports are never produced here, so asking to skip them is accepted
+	flags["--skip-param-sensitivity"] = [] {};
+	flags["--skip-per-combo-esr"] = [] {};
+	flags["--help"] = flags["-h"] = [&] { o.help = true; };
+
+	for (size_t i = 0; i < args.size(); i++) {
+		std::string name = args[i], value;
+		bool inlineValue = false;
+		if (name.rfind("--", 0) == 0) {
+			const size_t eq = name.find('=');
+			if (eq != std::string::npos) {
+				value = name.substr(eq + 1);
+				name.resize(eq);
+				inlineValue = true;
+			}
+		}
+		if (UNSUPPORTED.count(name))
+			throw std::runtime_error(name + " is a param_train.py option that this trainer does not implement "
+			                                "(see README.md)");
+		if (const auto f = flags.find(name); f != flags.end()) {
+			if (inlineValue) throw std::runtime_error(name + " takes no value");
+			f->second();
+		} else if (const auto v = valued.find(name); v != valued.end()) {
+			if (!inlineValue) {
+				if (++i >= args.size()) throw std::runtime_error(name + " needs a value");
+				value = args[i];
+			}
+			v->second(value);
+		} else {
+			throw std::runtime_error("unknown option: " + args[i]);
+		}
+	}
+	if (o.help) return o;
+	auto require = [](bool ok, const char* what) {
+		if (!ok) throw std::runtime_error(what);
+	};
+	require(!o.dataset.empty(), "--dataset is required");
+	require(!o.output.empty(), "--output is required");
+	require(o.loss == "esr" || o.loss == "mse", "--loss must be esr or mse");
+	require(o.epochs >= 0, "--epochs must be >= 0");
+	require(o.restartPeriod >= 1 && o.restartMult >= 1, "--restart-period and --restart-mult must be >= 1");
+	require(!o.restartMaxGiven || o.restartMaxPeriod >= 0, "--restart-max-period must be >= 0");
+	require(o.batchSize >= 1 && o.stepsPerEpoch >= 1 && o.valPasses >= 1,
+	        "--batch-size, --steps-per-epoch and --val-passes must be >= 1");
+	require(o.cropLen >= 2048, "--crop-len must be >= 2048 (the largest STFT size)");
+	require(!o.repeatsGiven || o.repeats >= 1, "--repeats must be >= 1");
+	require(o.valSplit >= 0 && o.valSplit < 1 && o.holdoutFrac >= 0 && o.holdoutFrac < 1,
+	        "--val-split and --holdout-frac must be in [0, 1)");
+	require(o.preEmph >= 0 && o.mrstftWeight >= 0 && o.esrFloor >= 0,
+	        "--pre-emph, --mrstft-weight and --esr-floor must be >= 0");
+	require(o.seed >= 0 && o.seed <= 0xffffffffL, "--seed must be in [0, 2^32)");
+	require(o.threads >= 0, "--threads must be >= 0");
+	return o;
+}
+
+Json Options::toJson() const {
+	Json j = Json::object();
+	j.set("dataset", dataset).set("output", output).set("epochs", epochs).set("restart_period", restartPeriod);
+	j.set("restart_mult", restartMult).set("restart_max_period", restartMaxPeriod).set("restart_decay", restartDecay);
+	j.set("stale_cycles", staleCycles).set("stale_epochs", staleEpochs).set("batch_size", batchSize).set("lr", lr);
+	j.set("film_lr_mult", filmLrMult).set("crop_len", cropLen).set("steps_per_epoch", stepsPerEpoch);
+	j.set("repeats", repeats).set("holdout_frac", holdoutFrac).set("val_split", valSplit);
+	j.set("restart_lr_floor", restartLrFloor).set("fixed_val_windows", fixedValWindows).set("val_passes", valPasses);
+	j.set("loss", loss).set("pre_emph", preEmph).set("esr_floor", esrFloor).set("mrstft_weight", mrstftWeight);
+	j.set("seed", seed).set("clip_norm", clipNorm).set("widths", "4,8");
+	return j;
+}
+
+std::string usageText() {
+	return "usage: pnam-train --dataset DIR --output MODEL.param.nam [options]\n"
+	       "\n"
+	       "Options follow param_train.py (same names and defaults):\n"
+	       "  --epochs N (100; 0 = open-ended SGDR)   --batch-size N (16)      --crop-len N (44100)\n"
+	       "  --steps-per-epoch N (50)  --lr (3e-4)   --film-lr-mult (5)       --clip-norm (1.0)\n"
+	       "  --restart-period (50)  --restart-mult (2)  --restart-max-period (1200)  --restart-decay (0.97)\n"
+	       "  --restart-lr-floor (1e-6)  --stale-cycles  --stale-epochs\n"
+	       "  --holdout-frac (0.1)  --val-split (0.05)  --val-passes (4)  --fixed-val-windows  --repeats\n"
+	       "  --loss esr|mse  --pre-emph (0.85)  --esr-floor (0.05)  --mrstft-weight (0.1)  --seed (42)\n"
+	       "  --checkpoint-dir DIR  --resume CKPT  --log-csv PATH  --[no-]cycle-checkpoints\n"
+	       "  --[no-]mmap  --modeled-by NAME\n"
+	       "  --widths 4,8  --device cpu|auto  --amp off  (only these values)\n"
+	       "Own:\n"
+	       "  --threads N   worker threads (default: all logical CPUs)\n";
+}
+
+} // namespace pnam

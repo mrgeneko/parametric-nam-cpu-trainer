@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: MIT
+#include "export.h"
+
+#include <algorithm>
+#include <cmath>
+#include <ctime>
+#include <filesystem>
+#include <regex>
+#include <stdexcept>
+
+namespace pnam {
+
+namespace {
+
+bool isTruthy(const Json* j) { return j && !j->isNull() && !(j->type == Json::String && j->str.empty()); }
+
+// volts that a digital 1.0 maps to at the circuit input, from the circuit recorded in config.json; 0 = unknown
+double inputV0dbfs(const Json* input_level_file) {
+	if (!isTruthy(input_level_file) || input_level_file->type != Json::String) return 0;
+	std::filesystem::path path(input_level_file->str);
+	std::string ext = path.extension().string();
+	std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
+	try {
+		if (ext == ".acmod" || ext == ".cir" || ext == ".net" || ext == ".sp" || ext == ".asc") {
+			if (ext != ".acmod") path.replace_extension(".acmod");
+			const Json doc = Json::parse(readFile(path.string()));
+			const Json* c = doc.find("circuit");
+			const Json* in = (c ? *c : doc).find("input");
+			const Json* v = in && in->type == Json::Object ? in->find("v0dbfs") : nullptr;
+			return v && !v->isNull() ? v->asNumber() : 0;
+		}
+		const std::string xml = readFile(path.string());
+		const std::regex component(R"(<Component\b[^>]*>)"), type(R"re(\b_Type="([^"]*)")re"),
+		    v0(R"re(\bV0dBFS="\s*([^"\s]+))re");
+		for (std::sregex_iterator it(xml.begin(), xml.end(), component), end; it != end; ++it) {
+			const std::string tag = it->str();
+			std::smatch m;
+			if (!std::regex_search(tag, m, type) || m[1].str().find("Circuit.Input") == std::string::npos) continue;
+			if (!std::regex_search(tag, m, v0)) return 0;
+			return std::stod(m[1].str());
+		}
+	} catch (const std::exception&) {
+		return 0; // the field is omitted rather than exported wrong
+	}
+	return 0;
+}
+
+} // namespace
+
+Json exportNam(Engine& engine, const std::vector<std::vector<float>>& weights, const Json& config,
+               const std::vector<float>& input) {
+	const auto& layouts = engine.layouts();
+	const int sampleRate = 48000;
+	const int P = layouts[0].P;
+
+	Json inputLevel;
+	if (const Json* o = config.find("input_level_dbu"); o && !o->isNull()) inputLevel = Json(o->asNumber());
+	else if (const double v = inputV0dbfs(config.find("input_level_file")); v != 0)
+		inputLevel = Json(20.0 * std::log10((v / std::sqrt(2.0)) / 0.7746));
+
+	const Json* paramMap = config.find("param_map");
+	const Json* bounds = config.find("bounds");
+	const Json* defaults = config.find("defaults");
+	const Json* steps = config.find("steps");
+	auto lookup = [](const Json* obj, const std::string& k) -> const Json* {
+		return obj && obj->type == Json::Object ? obj->find(k) : nullptr;
+	};
+	Json paramDefs = Json::array();
+	for (const auto& k : config.at("knobs").items) {
+		const std::string name = k.asString();
+		double lo = 0, hi = 1;
+		if (const Json* b = lookup(bounds, name)) {
+			lo = b->items.at(0).asNumber();
+			hi = b->items.at(1).asNumber();
+		}
+		const Json* d = lookup(defaults, name);
+		const double dflt = d && !d->isNull() ? d->asNumber() : std::nearbyint((lo + hi) / 2 * 1e4) / 1e4;
+		std::string shown = name;
+		if (const Json* m = lookup(paramMap, name)) shown = m->asString();
+		const auto a = shown.find_first_not_of(" \t\r\n"), z = shown.find_last_not_of(" \t\r\n");
+		shown = a == std::string::npos ? "" : shown.substr(a, z - a + 1);
+		Json e = Json::object();
+		e.set("name", Json(shown)).set("min", Json(lo)).set("max", Json(hi)).set("default", Json(dflt));
+		const Json* s = lookup(steps, name);
+		const long ns = s && !s->isNull() ? static_cast<long>(s->asNumber()) : 0;
+		if (ns >= 2) e.set("steps", Json(ns));
+		paramDefs.push(e);
+	}
+
+	const std::time_t t = std::time(nullptr);
+	const std::tm now = *std::localtime(&t);
+
+	const std::vector<float> clip(input.begin(), input.begin() + std::min<size_t>(input.size(), sampleRate * 10));
+	const std::vector<float> mid(P, 0.5f);
+
+	std::vector<Json> subs;
+	for (size_t i = 0; i < layouts.size(); i++) {
+		double gain = 1.0;
+		if (!clip.empty()) {
+			const auto out = engine.render(static_cast<int>(i), weights[i], clip, mid);
+			double e = 0;
+			for (float v : out) e += static_cast<double>(v) * v;
+			const float rms = static_cast<float>(std::sqrt(e / static_cast<double>(out.size())));
+			if (rms > 1e-8) gain = std::pow(10.0, -18.0 / 20.0) / rms;
+		}
+		Json w = Json::array();
+		for (float v : weights[i]) w.push(Json(static_cast<double>(v)));
+		const double headScale = weights[i].back();
+
+		Json films = Json::array();
+		for (int l = 0; l < NL; l++) films.push(Json("layer_" + std::to_string(l)));
+		Json par = Json::object();
+		par.set("type", "film").set("schema_version", 1).set("condition_size", P).set("head_mode", "skip");
+		par.set("film_layers", films).set("parameters", paramDefs);
+		Json cfg = Json::object();
+		cfg.set("layers", layouts[i].C).set("head_scale", Json(headScale)).set("parametric", par);
+
+		Json date = Json::object();
+		date.set("year", now.tm_year + 1900).set("month", now.tm_mon + 1).set("day", now.tm_mday);
+		date.set("hour", now.tm_hour).set("minute", now.tm_min).set("second", now.tm_sec);
+		Json meta = Json::object();
+		auto add = [&](const char* key, const Json& v) {
+			if (isTruthy(&v)) meta.set(key, v);
+		};
+		auto get = [&](const char* key, const Json& dflt) {
+			const Json* j = config.find(key);
+			return j ? *j : dflt;
+		};
+		add("date", date);
+		add("loudness", Json(-18.0));
+		add("gain", Json(gain));
+		add("input_level_dbu", inputLevel);
+		add("name", get("name", get("circuit", Json(""))));
+		add("modeled_by", get("modeled_by", Json("")));
+		add("gear_make", get("gear_make", Json("")));
+		add("gear_model", get("gear_model", get("circuit", Json(""))));
+		add("gear_type", get("gear_type", Json("amp")));
+		add("tone_type", get("tone_type", Json("")));
+
+		Json sub = Json::object();
+		sub.set("version", "0.7.0").set("architecture", "ParametricWaveNet").set("config", cfg);
+		sub.set("weights", w).set("metadata", meta).set("sample_rate", sampleRate);
+		subs.push_back(std::move(sub));
+	}
+
+	Json list = Json::array();
+	const size_t n = subs.size();
+	for (size_t i = 0; i < n; i++) {
+		Json e = Json::object();
+		e.set("max_value", Json(std::nearbyint(static_cast<double>(i + 1) / n * 1e6) / 1e6)).set("model", subs[i]);
+		list.push(e);
+	}
+	const Json& fullMeta = subs.back().at("metadata");
+	Json meta = Json::object();
+	for (const auto& m : fullMeta.members)
+		if (m.first != "gain") meta.set(m.first, m.second);
+	meta.set("gain", fullMeta.at("gain"));
+	Json cfg = Json::object();
+	cfg.set("submodels", list);
+	Json nam = Json::object();
+	nam.set("version", "0.7.0").set("architecture", "SlimmableContainer").set("config", cfg);
+	nam.set("weights", Json::array()).set("metadata", meta).set("sample_rate", sampleRate);
+	return nam;
+}
+
+std::string namVariant(const std::string& output, const std::string& tag) {
+	const std::filesystem::path p(output);
+	const std::string name = p.filename().string(), suffix = ".param.nam";
+	std::string result;
+	if (name.size() >= suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0)
+		result = name.substr(0, name.size() - suffix.size()) + "." + tag + suffix;
+	else
+		result = p.stem().string() + "_" + tag + p.extension().string();
+	return (p.parent_path() / result).string();
+}
+
+NamModel readNam(const std::string& path) {
+	const Json nam = Json::parse(readFile(path));
+	if (nam.at("architecture").asString() != "SlimmableContainer")
+		throw std::runtime_error(path + ": only SlimmableContainer files are supported");
+	NamModel m;
+	for (const auto& s : nam.at("config").at("submodels").items) {
+		const Json& model = s.at("model");
+		const Json& cfg = model.at("config");
+		const Json& par = cfg.at("parametric");
+		if (par.at("schema_version").asNumber() != 1 || par.at("head_mode").asString() != "skip" ||
+		    par.at("type").asString() != "film")
+			throw std::runtime_error(path + ": only schema_version 1 FiLM skip-head models are supported");
+		const int C = static_cast<int>(cfg.at("layers").asNumber());
+		const int P = static_cast<int>(par.at("condition_size").asNumber());
+		const Layout lo(C, P);
+		std::vector<float> w;
+		for (const auto& v : model.at("weights").items) w.push_back(static_cast<float>(v.asNumber()));
+		if (w.size() != lo.total) throw std::runtime_error(path + ": wrong weight count");
+		if (m.layouts.empty())
+			for (const auto& p : par.at("parameters").items) {
+				m.paramNames.push_back(p.at("name").asString());
+				m.paramDefaults.push_back(p.at("default").asNumber());
+			}
+		m.layouts.push_back(lo);
+		m.weights.push_back(std::move(w));
+	}
+	if (m.layouts.empty()) throw std::runtime_error(path + ": no submodels");
+	return m;
+}
+
+} // namespace pnam

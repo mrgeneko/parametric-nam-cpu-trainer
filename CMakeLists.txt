@@ -1,0 +1,71 @@
+cmake_minimum_required(VERSION 3.20)
+project(parametric_nam_cpu_trainer VERSION 0.1.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU" OR CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+  message(FATAL_ERROR "GCC 12+ or Clang is required (the kernels use GCC vector extensions). "
+                      "On Windows use MinGW GCC or the clang++ driver.")
+endif()
+
+# SIMD is chosen at build time.
+option(PNAM_NATIVE "Tune for the build machine (-march/-mcpu=native)" ON)
+option(PNAM_AVX512 "x86-64: use 16-wide AVX-512 kernels" OFF)
+
+set(SIMD_FLAGS "")
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64" OR CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64")
+  if(PNAM_NATIVE AND NOT CMAKE_OSX_ARCHITECTURES)
+    set(SIMD_FLAGS -march=native)
+  else()
+    set(SIMD_FLAGS -mavx2 -mfma)
+  endif()
+  if(PNAM_AVX512)
+    list(APPEND SIMD_FLAGS -mavx512f -DPNAM_AVX512)
+  endif()
+elseif(PNAM_NATIVE)
+  set(SIMD_FLAGS -mcpu=native)
+endif()
+
+find_package(Threads REQUIRED)
+
+add_library(pffft STATIC third_party/pffft/pffft.c)
+target_include_directories(pffft SYSTEM PUBLIC third_party/pffft)
+target_compile_options(pffft PRIVATE ${SIMD_FLAGS} -O3 -ffast-math)
+if(UNIX)
+  target_link_libraries(pffft PUBLIC m)
+endif()
+
+add_library(pnam STATIC
+  src/audio_io.cpp src/checkpoint.cpp src/dataset.cpp src/engine.cpp src/export.cpp src/init.cpp src/json.cpp
+  src/loss.cpp src/mapped_file.cpp src/model.cpp src/optim.cpp src/options.cpp src/rng.cpp src/schedule.cpp
+  src/trainer.cpp)
+target_include_directories(pnam PUBLIC src)
+target_compile_options(pnam PUBLIC ${SIMD_FLAGS} PRIVATE -Wall -Wextra -Wno-unknown-pragmas -Wno-psabi)
+# only the numeric kernels use -ffast-math; the rest keeps IEEE NaN/Inf checks
+set_source_files_properties(src/model.cpp src/loss.cpp PROPERTIES COMPILE_OPTIONS "-O3;-ffast-math")
+target_link_libraries(pnam PUBLIC pffft Threads::Threads)
+
+add_executable(pnam-train src/main.cpp)
+target_link_libraries(pnam-train PRIVATE pnam)
+add_executable(pnam-render tools/render.cpp)
+target_link_libraries(pnam-render PRIVATE pnam)
+add_executable(pnam-toy-dataset tools/toy_dataset.cpp)
+target_link_libraries(pnam-toy-dataset PRIVATE pnam)
+
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(pnam-tests tests/tests.cpp)
+  target_link_libraries(pnam-tests PRIVATE pnam)
+  foreach(group model loss init rng optim schedule sampling export runs resume options)
+    add_test(NAME ${group} COMMAND pnam-tests ${group} ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures
+             $<TARGET_FILE:pnam-toy-dataset> ${CMAKE_CURRENT_BINARY_DIR}/test_work_${group})
+  endforeach()
+  add_test(NAME end_to_end
+           COMMAND ${CMAKE_COMMAND} -DTRAIN=$<TARGET_FILE:pnam-train> -DTOY=$<TARGET_FILE:pnam-toy-dataset>
+                   -DRENDER=$<TARGET_FILE:pnam-render> -DWORK=${CMAKE_CURRENT_BINARY_DIR}/test_work_e2e
+                   -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/end_to_end.cmake)
+endif()

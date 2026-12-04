@@ -1,0 +1,7 @@
+build*/
+*.param.nam
+*.ckpt
+*.wav
+*.npy
+.DS_Store
+__pycache__/

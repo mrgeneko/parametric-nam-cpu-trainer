@@ -29,6 +29,16 @@ struct Options {
 	double clipNorm = 1.0;
 	bool cycleCheckpoints = true, mmap = true;
 	long threads = 0;
+	std::vector<int> widths = {4, 8}; // sorted, unique
+	std::vector<std::string> tierLabels() const; // param_train's: lite, w<N>..., full
+	long condHidden = 0;
+	bool perTierClip = false, skipNonfiniteGrad = false, spectralNorm = false;
+	bool skipParamSensitivity = false, skipPerComboEsr = false;
+	double rollbackFactor = 0, rollbackLrScale = 0.5;
+	long rollbackEvery = 25, rollbackPatience = 1, rollbackLrRecover = 0, maxRollbacks = 5;
+	std::vector<std::pair<std::string, double>> knobBoost;
+	std::string initFrom;
+	std::vector<std::string> freezeTiers;
 	bool help = false;
 	Json toJson() const;
 };

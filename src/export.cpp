@@ -110,8 +110,16 @@ Json exportNam(Engine& engine, const std::vector<std::vector<float>>& weights, c
 		Json films = Json::array();
 		for (int l = 0; l < NL; l++) films.push(Json("layer_" + std::to_string(l)));
 		Json par = Json::object();
-		par.set("type", "film").set("schema_version", 1).set("condition_size", P).set("head_mode", "skip");
+		const int H = layouts[i].H;
+		par.set("type", H ? "film+cond" : "film").set("schema_version", H ? 3 : 1);
+		par.set("condition_size", P).set("head_mode", "skip");
 		par.set("film_layers", films).set("parameters", paramDefs);
+		if (H) {
+			Json enc = Json::object();
+			enc.set("hidden", H).set("depth", 2).set("hidden_activation", "silu").set("output_activation", "tanh");
+			enc.set("output", "concat").set("cond_size", P + H);
+			par.set("cond_encoder", enc);
+		}
 		Json cfg = Json::object();
 		cfg.set("layers", layouts[i].C).set("head_scale", Json(headScale)).set("parametric", par);
 
@@ -183,12 +191,19 @@ NamModel readNam(const std::string& path) {
 		const Json& model = s.at("model");
 		const Json& cfg = model.at("config");
 		const Json& par = cfg.at("parametric");
-		if (par.at("schema_version").asNumber() != 1 || par.at("head_mode").asString() != "skip" ||
-		    par.at("type").asString() != "film")
-			throw std::runtime_error(path + ": only schema_version 1 FiLM skip-head models are supported");
+		int H = 0;
+		const Json* enc = par.find("cond_encoder");
+		if (enc) {
+			H = static_cast<int>(enc->at("hidden").asNumber());
+			if (enc->at("depth").asNumber() != 2)
+				throw std::runtime_error(path + ": only a depth-2 cond_encoder is supported");
+		}
+		if (par.at("schema_version").asNumber() != (enc ? 3 : 1) || par.at("head_mode").asString() != "skip" ||
+		    par.at("type").asString() != (enc ? "film+cond" : "film"))
+			throw std::runtime_error(path + ": only FiLM skip-head models (schema 1, or 3 with cond_encoder) are supported");
 		const int C = static_cast<int>(cfg.at("layers").asNumber());
 		const int P = static_cast<int>(par.at("condition_size").asNumber());
-		const Layout lo(C, P);
+		const Layout lo(C, P, H);
 		std::vector<float> w;
 		for (const auto& v : model.at("weights").items) w.push_back(static_cast<float>(v.asNumber()));
 		if (w.size() != lo.total) throw std::runtime_error(path + ": wrong weight count");

@@ -8,6 +8,8 @@
 #include <set>
 #include <stdexcept>
 
+#include "model.h"
+
 namespace pnam {
 
 namespace {
@@ -27,13 +29,31 @@ double toDouble(const std::string& name, const std::string& v) {
 }
 
 // options of param_train.py that this trainer does not implement
-const std::set<std::string> UNSUPPORTED = {
-    "--knob-boost",     "--spectral-norm",      "--lora-rank",      "--gamma-bound",       "--beta-bound",
-    "--output-limit",   "--cond-hidden",        "--per-tier-clip",  "--skip-nonfinite-grad",
-    "--rollback-factor", "--rollback-lr-scale", "--rollback-every", "--rollback-patience",
-    "--rollback-lr-recover", "--max-rollbacks", "--init-from",      "--freeze-tiers"};
+const std::set<std::string> UNSUPPORTED = {"--lora-rank", "--gamma-bound", "--beta-bound", "--output-limit"};
+
+std::vector<std::string> split(const std::string& v) { // comma list, blanks trimmed, empty entries dropped
+	std::vector<std::string> out;
+	size_t a = 0;
+	while (a <= v.size()) {
+		size_t b = v.find(',', a);
+		if (b == std::string::npos) b = v.size();
+		const size_t first = v.find_first_not_of(" \t", a), last = v.find_last_not_of(" \t", b ? b - 1 : 0);
+		if (first != std::string::npos && first < b) out.push_back(v.substr(first, last - first + 1));
+		a = b + 1;
+	}
+	return out;
+}
 
 } // namespace
+
+std::vector<std::string> Options::tierLabels() const {
+	std::vector<std::string> l;
+	for (size_t i = 0; i < widths.size(); i++)
+		l.push_back(widths.size() == 1 || i + 1 == widths.size() ? "full"
+		            : i == 0                                     ? "lite"
+		                                                         : "w" + std::to_string(widths[i]));
+	return l;
+}
 
 Options parseOptions(const std::vector<std::string>& args) {
 	Options o;
@@ -84,25 +104,53 @@ Options parseOptions(const std::vector<std::string>& args) {
 	valued["--amp"] = [](const std::string& v) {
 		if (v != "off") throw std::runtime_error("--amp " + v + ": mixed precision is not implemented");
 	};
-	valued["--widths"] = [](const std::string& v) {
-		std::set<long> w;
-		size_t a = 0;
-		while (a <= v.size()) {
-			size_t b = v.find(',', a);
-			if (b == std::string::npos) b = v.size();
-			if (b > a) w.insert(toLong("--widths", v.substr(a, b - a)));
-			a = b + 1;
+	valued["--widths"] = [&o](const std::string& v) {
+		std::set<int> w;
+		for (const auto& s : split(v)) {
+			const long n = toLong("--widths", s);
+			if (n < 1 || n > MAX_CHANNELS)
+				throw std::runtime_error("--widths " + v + ": widths from 1 to " + std::to_string(MAX_CHANNELS));
+			w.insert(static_cast<int>(n));
 		}
-		if (w != std::set<long>{4, 8}) throw std::runtime_error("--widths " + v + ": only 4,8 is implemented");
+		if (!w.empty()) o.widths.assign(w.begin(), w.end());
 	};
+	dbl("--rollback-factor", o.rollbackFactor);
+	dbl("--rollback-lr-scale", o.rollbackLrScale);
+	lng("--rollback-every", o.rollbackEvery);
+	lng("--rollback-patience", o.rollbackPatience);
+	lng("--rollback-lr-recover", o.rollbackLrRecover);
+	lng("--max-rollbacks", o.maxRollbacks);
+	lng("--cond-hidden", o.condHidden);
+	str("--init-from", o.initFrom);
+	valued["--freeze-tiers"] = [&o](const std::string& v) { o.freezeTiers = split(v); };
+	valued["--knob-boost"] = [&o](const std::string& v) {
+		o.knobBoost.clear();
+		for (const auto& s : split(v)) {
+			const size_t eq = s.find('=');
+			if (eq == std::string::npos) throw std::runtime_error("--knob-boost: bad entry '" + s + "' (want NAME=mult)");
+			std::string name = s.substr(0, eq), mult = s.substr(eq + 1);
+			name.erase(name.find_last_not_of(" \t") + 1);
+			mult.erase(0, mult.find_first_not_of(" \t"));
+			const double m = toDouble("--knob-boost", mult);
+			bool seen = false;
+			for (auto& k : o.knobBoost)
+				if (k.first == name) {
+					k.second = m;
+					seen = true;
+				}
+			if (!seen) o.knobBoost.emplace_back(name, m);
+		}
+	};
+	flags["--per-tier-clip"] = [&] { o.perTierClip = true; };
+	flags["--skip-nonfinite-grad"] = [&] { o.skipNonfiniteGrad = true; };
+	flags["--spectral-norm"] = [&] { o.spectralNorm = true; };
 	flags["--fixed-val-windows"] = [&] { o.fixedValWindows = true; };
 	flags["--cycle-checkpoints"] = [&] { o.cycleCheckpoints = true; };
 	flags["--no-cycle-checkpoints"] = [&] { o.cycleCheckpoints = false; };
 	flags["--mmap"] = [&] { o.mmap = true; };
 	flags["--no-mmap"] = [&] { o.mmap = false; };
-	// these reports are never produced here, so asking to skip them is accepted
-	flags["--skip-param-sensitivity"] = [] {};
-	flags["--skip-per-combo-esr"] = [] {};
+	flags["--skip-param-sensitivity"] = [&] { o.skipParamSensitivity = true; };
+	flags["--skip-per-combo-esr"] = [&] { o.skipPerComboEsr = true; };
 	flags["--help"] = flags["-h"] = [&] { o.help = true; };
 
 	for (size_t i = 0; i < args.size(); i++) {
@@ -152,6 +200,27 @@ Options parseOptions(const std::vector<std::string>& args) {
 	        "--pre-emph, --mrstft-weight and --esr-floor must be >= 0");
 	require(o.seed >= 0 && o.seed <= 0xffffffffL, "--seed must be in [0, 2^32)");
 	require(o.threads >= 0, "--threads must be >= 0");
+	require(o.condHidden >= 0 && o.condHidden <= 1024, "--cond-hidden must be 0..1024");
+	require(o.initFrom.empty() || o.resume.empty(),
+	        "--init-from and --resume are mutually exclusive: one starts a new run from old weights, the other continues one");
+	const auto labels = o.tierLabels();
+	size_t frozen = 0;
+	for (const auto& t : o.freezeTiers) {
+		bool known = false;
+		for (const auto& l : labels) known |= l == t;
+		if (!known) {
+			std::string all;
+			for (const auto& l : labels) all += (all.empty() ? "" : ", ") + l;
+			throw std::runtime_error("--freeze-tiers: unknown tier '" + t + "' -- this model's tiers are " + all);
+		}
+	}
+	for (const auto& l : labels)
+		for (const auto& t : o.freezeTiers)
+			if (l == t) {
+				frozen++;
+				break;
+			}
+	require(frozen < labels.size(), "--freeze-tiers names every tier: nothing left to train");
 	return o;
 }
 
@@ -164,7 +233,16 @@ Json Options::toJson() const {
 	j.set("repeats", repeats).set("holdout_frac", holdoutFrac).set("val_split", valSplit);
 	j.set("restart_lr_floor", restartLrFloor).set("fixed_val_windows", fixedValWindows).set("val_passes", valPasses);
 	j.set("loss", loss).set("pre_emph", preEmph).set("esr_floor", esrFloor).set("mrstft_weight", mrstftWeight);
-	j.set("seed", seed).set("clip_norm", clipNorm).set("widths", "4,8");
+	std::string w, f;
+	for (int n : widths) w += (w.empty() ? "" : ",") + std::to_string(n);
+	for (const auto& t : freezeTiers) f += (f.empty() ? "" : ",") + t;
+	std::string boost;
+	for (const auto& k : knobBoost) boost += (boost.empty() ? "" : ",") + k.first + "=" + std::to_string(k.second);
+	j.set("seed", seed).set("clip_norm", clipNorm).set("widths", w);
+	j.set("cond_hidden", condHidden).set("per_tier_clip", perTierClip).set("skip_nonfinite_grad", skipNonfiniteGrad).set("spectral_norm", spectralNorm);
+	j.set("rollback_factor", rollbackFactor).set("rollback_lr_scale", rollbackLrScale).set("rollback_every", rollbackEvery);
+	j.set("rollback_patience", rollbackPatience).set("rollback_lr_recover", rollbackLrRecover);
+	j.set("max_rollbacks", maxRollbacks).set("knob_boost", boost).set("init_from", initFrom).set("freeze_tiers", f);
 	return j;
 }
 
@@ -180,7 +258,11 @@ std::string usageText() {
 	       "  --loss esr|mse  --pre-emph (0.85)  --esr-floor (0.05)  --mrstft-weight (0.1)  --seed (42)\n"
 	       "  --checkpoint-dir DIR  --resume CKPT  --log-csv PATH  --[no-]cycle-checkpoints\n"
 	       "  --[no-]mmap  --modeled-by NAME\n"
-	       "  --widths 4,8  --device cpu|auto  --amp off  (only these values)\n"
+	       "  --widths LIST (4,8; each 1..32)  --cond-hidden N (0)  --spectral-norm  --init-from CKPT  --freeze-tiers LIST\n"
+	       "  --knob-boost NAME=mult,...  --per-tier-clip  --skip-nonfinite-grad\n"
+	       "  --rollback-factor (0=off) --rollback-lr-scale (0.5) --rollback-every (25) --rollback-patience (1)\n"
+	       "  --rollback-lr-recover (0)  --max-rollbacks (5)  --skip-param-sensitivity  --skip-per-combo-esr\n"
+	       "  --device cpu|auto  --amp off  (only these values)\n"
 	       "Own:\n"
 	       "  --threads N   worker threads (default: all logical CPUs)\n";
 }

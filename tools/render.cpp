@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// pnam-render MODEL.param.nam IN.wav OUT.wav [--tier 4|8] [--params v1,v2,...]
+// pnam-render MODEL.param.nam IN.wav OUT.wav [--tier WIDTH] [--params v1,v2,...]
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -14,7 +14,7 @@
 int main(int argc, char** argv) {
 	try {
 		if (argc < 4) {
-			std::fprintf(stderr, "usage: pnam-render MODEL.param.nam IN.wav OUT.wav [--tier 4|8] [--params v1,v2,..]\n");
+			std::fprintf(stderr, "usage: pnam-render MODEL.param.nam IN.wav OUT.wav [--tier WIDTH] [--params v1,v2,..]\n");
 			return 2;
 		}
 		const pnam::NamModel m = pnam::readNam(argv[1]);

@@ -4,6 +4,7 @@
 #include "model.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -18,9 +19,16 @@ int historyLength() {
 	return n;
 }
 
-Layout::Layout(int channels, int numParams) : C(channels), P(numParams) {
+Layout::Layout(int channels, int numParams, int condHidden)
+    : C(channels), P(numParams), H(numParams > 0 ? condHidden : 0), D(numParams + H) {
 	size_t o = 0;
 	auto take = [&](size_t n) { size_t r = o; o += n; return r; };
+	if (H) {
+		enc1 = take(static_cast<size_t>(H) * P);
+		enc1b = take(H);
+		enc2 = take(static_cast<size_t>(H) * H);
+		enc2b = take(H);
+	}
 	rech = take(C);
 	for (int i = 0; i < NL; i++) {
 		l[i].conv = take(static_cast<size_t>(C) * C * KERNEL[i]);
@@ -28,7 +36,7 @@ Layout::Layout(int channels, int numParams) : C(channels), P(numParams) {
 		l[i].mix = take(C);
 		l[i].l1 = take(static_cast<size_t>(C) * C);
 		l[i].l1b = take(C);
-		l[i].film = take(static_cast<size_t>(2) * C * P);
+		l[i].film = take(static_cast<size_t>(2) * C * D);
 		l[i].filmb = take(2 * C);
 	}
 	head = take(static_cast<size_t>(HEAD_KERNEL) * C);
@@ -40,6 +48,12 @@ Layout::Layout(int channels, int numParams) : C(channels), P(numParams) {
 std::vector<std::pair<size_t, size_t>> Layout::tensors() const {
 	std::vector<std::pair<size_t, size_t>> t;
 	auto add = [&](size_t off, size_t n) { t.emplace_back(off, n); };
+	if (H) {
+		add(enc1, static_cast<size_t>(H) * P);
+		add(enc1b, H);
+		add(enc2, static_cast<size_t>(H) * H);
+		add(enc2b, H);
+	}
 	add(rech, C);
 	for (int i = 0; i < NL; i++) {
 		add(l[i].conv, static_cast<size_t>(C) * C * KERNEL[i]);
@@ -47,7 +61,7 @@ std::vector<std::pair<size_t, size_t>> Layout::tensors() const {
 		add(l[i].mix, C);
 		add(l[i].l1, static_cast<size_t>(C) * C);
 		add(l[i].l1b, C);
-		add(l[i].film, static_cast<size_t>(2) * C * P);
+		add(l[i].film, static_cast<size_t>(2) * C * D);
 		add(l[i].filmb, 2 * C);
 	}
 	add(head, static_cast<size_t>(HEAD_KERNEL) * C);
@@ -58,6 +72,7 @@ std::vector<std::pair<size_t, size_t>> Layout::tensors() const {
 
 std::vector<char> Layout::filmMask() const {
 	std::vector<char> m(total, 0);
+	for (size_t k = 0; k < rech; k++) m[k] = 1; // the encoder
 	for (int i = 0; i < NL; i++)
 		for (size_t k = l[i].film; k < l[i].filmb + 2 * C; k++) m[k] = 1;
 	return m;
@@ -74,7 +89,9 @@ namespace {
 constexpr long CHUNK = 1024;
 constexpr float SLOPE = 0.01f;
 
-template <int C> class TierImpl final : public Tier {
+// C is the kernel width. With PADDED the model has fewer channels (lo.C): the extra ones get zero weights and stay
+// zero, which computes exactly the narrower model.
+template <int C, bool PADDED> class TierImpl final : public Tier {
 	using KN = Kern<C>;
 	using V = typename KN::V;
 	static constexpr int VW = KN::VW, R = KN::R, S = KN::S;
@@ -114,6 +131,12 @@ public:
 		da = dx;
 		tmp = dx;
 		abuf = dx;
+		cond.assign(lo.D, 0.f);
+		dcond = cond;
+		hidden.assign(lo.H, 0.f);
+		for (int i = 0; i < C; i++) rech[i] = 0;
+		for (auto& L : L_)
+			for (int i = 0; i < C; i++) L.mix[i] = L.bias[i] = L.l1b[i] = L.gamma[i] = L.beta[i] = 0;
 	}
 
 	size_t length() const override { return static_cast<size_t>(T); }
@@ -131,7 +154,7 @@ public:
 		runForward(audio, knobs);
 		if (y) std::copy(yOut.begin(), yOut.end(), y);
 		const double loss = lossFn(yOut.data(), dy.data());
-		runBackward(knobs, grad);
+		runBackward(grad);
 		return loss;
 	}
 
@@ -140,36 +163,43 @@ private:
 	Layout lo;
 	long T;
 	const float* W = nullptr;
+	// the model's channel count
+	int channels() const {
+		if constexpr (PADDED) return lo.C;
+		else return C;
+	}
 	float rech[C], grech[C];
 	std::vector<float> hw, ghw;
+	std::vector<float> cond, dcond, hidden; // [knobs, encoder output], and the encoder's first layer
 	float hbias = 0, ghbias = 0, headScale = 1, gscale = 0;
 	std::vector<float> in, yRaw, yOut, dy, abuf, skip, dskip, dx, da, tmp;
 
 	void load(const float* w) {
 		W = w;
-		for (int j = 0; j < C; j++) rech[j] = w[lo.rech + j];
+		const int c = channels();
+		for (int j = 0; j < c; j++) rech[j] = w[lo.rech + j];
 		for (int l = 0; l < NL; l++) {
 			Layer& L = L_[l];
 			const auto& o = lo.l[l];
 			const int K = KERNEL[l];
-			for (int i = 0; i < C; i++)
-				for (int j = 0; j < C; j++) {
+			for (int i = 0; i < c; i++)
+				for (int j = 0; j < c; j++) {
 					for (int k = 0; k < K; k++) {
-						const float v = w[o.conv + static_cast<size_t>(i * C + j) * K + k];
+						const float v = w[o.conv + static_cast<size_t>(i * c + j) * K + k];
 						L.wf[(k * C + j) * C + i] = v;
 						L.wt[((K - 1 - k) * C + i) * C + j] = v;
 					}
-					L.l1f[j * C + i] = L.l1t[i * C + j] = w[o.l1 + i * C + j];
+					L.l1f[j * C + i] = L.l1t[i * C + j] = w[o.l1 + i * c + j];
 				}
-			for (int i = 0; i < C; i++) {
+			for (int i = 0; i < c; i++) {
 				L.mix[i] = w[o.mix + i];
 				L.bias[i] = w[o.convb + i];
 				L.l1b[i] = w[o.l1b + i];
 			}
 		}
 		for (int k = 0; k < HK; k++)
-			for (int j = 0; j < C; j++) hw[k * C + j] = w[lo.head + j * HK + k];
-		hbias = w[lo.head + HK * C];
+			for (int j = 0; j < c; j++) hw[k * C + j] = w[lo.head + j * HK + k];
+		hbias = w[lo.head + HK * c];
 		headScale = w[lo.total - 1];
 	}
 
@@ -184,17 +214,57 @@ private:
 		}
 	}
 
-	// FiLM: gamma/beta = Linear(knobs)
+	// cond = the knobs, or [knobs, tanh(Linear(silu(Linear(knobs))))] with the encoder
+	void encode(const float* knobs) {
+		const int P = lo.P, H = lo.H;
+		std::copy(knobs, knobs + P, cond.begin());
+		for (int r = 0; r < H; r++) {
+			float v = W[lo.enc1b + r];
+			for (int p = 0; p < P; p++) v += W[lo.enc1 + static_cast<size_t>(r) * P + p] * knobs[p];
+			hidden[r] = v;
+		}
+		for (int r = 0; r < H; r++) {
+			float v = W[lo.enc2b + r];
+			for (int k = 0; k < H; k++) v += W[lo.enc2 + static_cast<size_t>(r) * H + k] * silu(hidden[k]);
+			cond[P + r] = std::tanh(v);
+		}
+	}
+
+	static float sigmoid(float x) { return 1.f / (1.f + std::exp(-x)); }
+	static float silu(float x) { return x * sigmoid(x); }
+
+	// FiLM: gamma/beta = Linear(cond)
 	void control(const float* knobs) {
-		const int P = lo.P;
+		const int D = lo.D, c = channels();
+		encode(knobs);
 		for (int l = 0; l < NL; l++) {
 			Layer& L = L_[l];
-			for (int r = 0; r < 2 * C; r++) {
+			for (int r = 0; r < 2 * c; r++) {
 				float v = W[lo.l[l].filmb + r];
-				for (int p = 0; p < P; p++) v += W[lo.l[l].film + static_cast<size_t>(r) * P + p] * knobs[p];
-				if (r < C) L.gamma[r] = v;
-				else L.beta[r - C] = v;
+				for (int p = 0; p < D; p++) v += W[lo.l[l].film + static_cast<size_t>(r) * D + p] * cond[p];
+				if (r < c) L.gamma[r] = v;
+				else L.beta[r - c] = v;
 			}
+		}
+	}
+
+	// from d(loss)/d(cond) back through the encoder
+	void encoderGrad(float* out) {
+		const int P = lo.P, H = lo.H;
+		std::vector<float> d2(H), d1(H, 0.f);
+		for (int r = 0; r < H; r++) d2[r] = dcond[P + r] * (1.f - cond[P + r] * cond[P + r]);
+		for (int r = 0; r < H; r++) {
+			out[lo.enc2b + r] += d2[r];
+			for (int k = 0; k < H; k++) {
+				out[lo.enc2 + static_cast<size_t>(r) * H + k] += d2[r] * silu(hidden[k]);
+				d1[k] += d2[r] * W[lo.enc2 + static_cast<size_t>(r) * H + k];
+			}
+		}
+		for (int k = 0; k < H; k++) {
+			const float s = sigmoid(hidden[k]);
+			const float d = d1[k] * s * (1.f + hidden[k] * (1.f - s));
+			out[lo.enc1b + k] += d;
+			for (int p = 0; p < P; p++) out[lo.enc1 + static_cast<size_t>(k) * P + p] += d * cond[p];
 		}
 	}
 
@@ -356,7 +426,7 @@ private:
 		}
 	}
 
-	void runBackward(const float* knobs, float* grad) {
+	void runBackward(float* grad) {
 		for (long t = 0; t < T; t++) {
 			gscale += dy[t] * yRaw[t];
 			dy[t] *= headScale;
@@ -388,46 +458,58 @@ private:
 				for (int c = 0; c < C; c++) s[c] += dx[t * C + c] * in[c0 + t];
 			for (int c = 0; c < C; c++) grech[c] += s[c];
 		}
-		addGrad(knobs, grad);
+		addGrad(grad);
 	}
 
-	void addGrad(const float* knobs, float* out) {
-		const int P = lo.P;
+	void addGrad(float* out) {
+		const int D = lo.D, c = channels();
+		std::fill(dcond.begin(), dcond.end(), 0.f);
 		out[lo.total - 1] += gscale;
-		for (int j = 0; j < C; j++) out[lo.rech + j] += grech[j];
+		for (int j = 0; j < c; j++) out[lo.rech + j] += grech[j];
 		for (int l = 0; l < NL; l++) {
 			Layer& L = L_[l];
 			const auto& o = lo.l[l];
 			const int K = KERNEL[l];
-			for (int i = 0; i < C; i++)
-				for (int j = 0; j < C; j++) {
+			for (int i = 0; i < c; i++)
+				for (int j = 0; j < c; j++) {
 					for (int k = 0; k < K; k++)
-						out[o.conv + static_cast<size_t>(i * C + j) * K + k] += L.gwf[(k * C + j) * C + i];
-					out[o.l1 + i * C + j] += L.gl1[j * C + i];
+						out[o.conv + static_cast<size_t>(i * c + j) * K + k] += L.gwf[(k * C + j) * C + i];
+					out[o.l1 + i * c + j] += L.gl1[j * C + i];
 				}
-			for (int i = 0; i < C; i++) {
+			for (int i = 0; i < c; i++) {
 				out[o.mix + i] += L.gmix[i];
 				out[o.convb + i] += L.gbias[i];
 				out[o.l1b + i] += L.gl1b[i];
 			}
-			for (int r = 0; r < 2 * C; r++) {
-				const float d = r < C ? L.dg[r] : L.db[r - C];
+			for (int r = 0; r < 2 * c; r++) {
+				const float d = r < c ? L.dg[r] : L.db[r - c];
 				out[o.filmb + r] += d;
-				for (int p = 0; p < P; p++) out[o.film + static_cast<size_t>(r) * P + p] += d * knobs[p];
+				const size_t row = o.film + static_cast<size_t>(r) * D;
+				for (int p = 0; p < D; p++) out[row + p] += d * cond[p];
+				if (lo.H)
+					for (int p = 0; p < D; p++) dcond[p] += d * W[row + p];
 			}
 		}
 		for (int k = 0; k < HK; k++)
-			for (int j = 0; j < C; j++) out[lo.head + j * HK + k] += ghw[k * C + j];
-		out[lo.head + HK * C] += ghbias;
+			for (int j = 0; j < c; j++) out[lo.head + j * HK + k] += ghw[k * C + j];
+		out[lo.head + HK * c] += ghbias;
+		if (lo.H) encoderGrad(out);
 	}
 };
 
 } // namespace
 
 std::unique_ptr<Tier> makeTier(const Layout& lo, size_t T) {
-	if (lo.C == 4) return std::make_unique<TierImpl<4>>(lo, T);
-	if (lo.C == 8) return std::make_unique<TierImpl<8>>(lo, T);
-	throw std::runtime_error("channel width " + std::to_string(lo.C) + " is not built (only 4 and 8)");
+	auto make = [&]<int C>() -> std::unique_ptr<Tier> {
+		if (lo.C == C) return std::make_unique<TierImpl<C, false>>(lo, T);
+		return std::make_unique<TierImpl<C, true>>(lo, T);
+	};
+	if (lo.C < 1 || lo.C > MAX_CHANNELS)
+		throw std::runtime_error("channel width " + std::to_string(lo.C) + " is not built (1 to 32)");
+	if (lo.C <= 4) return make.template operator()<4>();
+	if (lo.C <= 8) return make.template operator()<8>();
+	if (lo.C <= 16) return make.template operator()<16>();
+	return make.template operator()<32>();
 }
 
 } // namespace pnam

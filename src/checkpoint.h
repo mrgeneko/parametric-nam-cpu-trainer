@@ -16,7 +16,9 @@ struct Checkpoint {
 	long epoch = 0;
 	int numParams = 0;
 	std::vector<int> widths;
+	int condHidden = 0;
 	Weights model;
+	Weights spectral; // per tier u/v of a spectral-norm run; empty vectors (or none) otherwise
 	AdamW opt;
 	Schedule sched;
 	std::vector<double> bestEsr;

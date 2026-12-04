@@ -21,7 +21,7 @@ struct NamModel {
 	std::vector<std::string> paramNames;
 	std::vector<double> paramDefaults;
 };
-// reads containers of schema_version 1, skip head, widths 4/8
+// reads containers of skip-head models, schema_version 1 or 3 (knob encoder)
 NamModel readNam(const std::string& path);
 
 } // namespace pnam

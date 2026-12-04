@@ -11,8 +11,20 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <regex>
+#include <sstream>
 #include <string>
 #include <thread>
+
+#ifdef _WIN32
+#include <io.h>
+#define dup _dup
+#define dup2 _dup2
+#define close _close
+#define fileno _fileno
+#else
+#include <unistd.h>
+#endif
 
 #include "audio_io.h"
 #include "checkpoint.h"
@@ -22,7 +34,9 @@
 #include "init.h"
 #include "options.h"
 #include "optim.h"
+#include "report.h"
 #include "schedule.h"
+#include "spectral.h"
 #include "trainer.h"
 
 using namespace pnam;
@@ -194,7 +208,7 @@ static void testOptim() {
 			for (size_t i = 0; i < lo[t].total; i++)
 				g[t][i] = (float)(std::sin((double)i * 0.37 + step + t) * (step % 3 ? 0.5 : 1e-4));
 		}
-		const double n = clipGradNorm(g, lo, 1.0);
+		const double n = clipGradNorm(g, lo, 1.0)[0];
 		normErr = std::max(normErr, maxRel(n, r.at("norms").items[step].asNumber()));
 		opt.step(w, g, lo);
 	}
@@ -296,12 +310,7 @@ static void testSampling() {
 	}
 }
 
-static void testExport() {
-	const std::string toy = toyDataset();
-	const Json& want = reference().at("export");
-	const Dataset ds(toy, 4096, 0.1, true);
-	Engine e(twoTiers(2), 4);
-	const Json got = exportNam(e, fixtureModel(), ds.config, ds.input);
+static void compareJson(const Json& got, const Json& want, const std::string& label) {
 	// compare every field except the date and the weights; numbers to a relative tolerance
 	int bad = 0, compared = 0;
 	std::function<void(const Json&, const Json&, const std::string&)> cmp = [&](const Json& a, const Json& b,
@@ -333,7 +342,16 @@ static void testExport() {
 		}
 	};
 	cmp(got, want, "");
-	below("export_nam fields differing (of " + std::to_string(compared) + ")", bad, 0);
+	below(label + " fields differing (of " + std::to_string(compared) + ")", bad, 0);
+}
+
+static void testExport() {
+	const std::string toy = toyDataset();
+	const Json& want = reference().at("export");
+	const Dataset ds(toy, 4096, 0.1, true);
+	Engine e(twoTiers(2), 4);
+	const Json got = exportNam(e, fixtureModel(), ds.config, ds.input);
+	compareJson(got, want, "export_nam");
 
 	fs::create_directories(work);
 	writeFileAtomic(work + "/x.param.nam", got.dump());
@@ -394,6 +412,41 @@ static void testResume() {
 	          ca.torchRng == cb.torchRng && ca.bestEsr == cb.bestEsr && ca.bestState == cb.bestState,
 	      "epoch-3 checkpoints bit-identical", 0, 0);
 
+	// the same with the options that add state: spectral-norm vectors, the knob encoder, odd widths, a frozen tier
+	{
+		auto extra = [&](const std::string& dir, const std::string& resume) {
+			Options o = options(dir, resume);
+			o.spectralNorm = true;
+			o.condHidden = 3;
+			o.widths = {3, 5, 8};
+			o.freezeTiers = {"w5"};
+			o.knobBoost = {{"Tone", 2.0}};
+			o.perTierClip = true;
+			o.skipParamSensitivity = o.skipPerComboEsr = true;
+			return o;
+		};
+		const std::string c = work + "/straight_x", d = work + "/resumed_x";
+		fs::remove_all(c);
+		fs::remove_all(d);
+		trainUntil(extra(c, ""), N);
+		fs::create_directories(d + "/ck");
+		writeFileAtomic(d + "/ck/STOP", "");
+		train(extra(d, ""));
+		trainUntil(extra(d, d + "/ck/latest.ckpt"), N);
+		const Checkpoint x = loadCheckpoint(c + "/ck/cycle_3.ckpt"), y = loadCheckpoint(d + "/ck/cycle_3.ckpt");
+		check(x.model == y.model && x.spectral == y.spectral && x.torchRng == y.torchRng && x.bestState == y.bestState,
+		      "epoch-3 checkpoints bit-identical (spectral norm, encoder, 3 widths)", 0, 0);
+		Options plain = extra(d, d + "/ck/latest.ckpt");
+		plain.spectralNorm = false;
+		bool threw = false;
+		try {
+			train(plain);
+		} catch (const std::exception&) {
+			threw = true;
+		}
+		check(threw, "refuses resuming a spectral-norm run without --spectral-norm", 0, 0);
+	}
+
 	// refusals
 	auto refuses = [&](const std::string& what, Options o) {
 		bool threw = false;
@@ -424,14 +477,20 @@ static void testOptions() {
 		}
 		check(threw, "refuses " + extra[0] + (extra.size() > 1 ? " " + extra[1] : ""), 0, 0);
 	};
-	for (const char* o : {"--knob-boost", "--spectral-norm", "--lora-rank", "--gamma-bound", "--beta-bound",
-	                      "--output-limit", "--cond-hidden", "--per-tier-clip", "--skip-nonfinite-grad",
-	                      "--rollback-factor", "--rollback-lr-scale", "--rollback-every", "--rollback-patience",
-	                      "--rollback-lr-recover", "--max-rollbacks", "--init-from", "--freeze-tiers", "--no-such-option",
-	                      "--batch", "--spectral-norm=1"})
+	for (const char* o : {"--lora-rank", "--gamma-bound", "--beta-bound", "--output-limit", "--no-such-option", "--batch",
+	                      "--spectral-norm=1"})
 		refuses({o});
-	refuses({"--widths", "3,8"});
-	refuses({"--widths", "8"});
+	refuses({"--widths", "3,40"});
+	refuses({"--widths", "0"});
+	refuses({"--freeze-tiers", "lite,full"});
+	refuses({"--freeze-tiers", "w5"});
+	refuses({"--knob-boost", "Gain"});
+	refuses({"--init-from", "a", "--resume", "b"});
+	refuses({"--cond-hidden", "-1"});
+	const Options w = parseOptions({"--dataset", "d", "-o", "m", "--widths", "8,3,5,8", "--knob-boost", " A = 2 ,B=3,"});
+	check(w.widths == std::vector<int>({3, 5, 8}) && w.tierLabels() == std::vector<std::string>({"lite", "w5", "full"}),
+	      "widths sorted and labelled as param_train", 0, 0);
+	check(w.knobBoost.size() == 2 && w.knobBoost[0].first == "A" && w.knobBoost[0].second == 2, "knob boost parsed", 0, 0);
 	refuses({"--device", "mps"});
 	refuses({"--amp", "bf16"});
 	refuses({"--batch-size", "4x"});
@@ -474,6 +533,190 @@ static void testRuns() {
 	}
 }
 
+static std::vector<Layout> featureLayouts(const Json& c, int P) {
+	std::vector<Layout> lo;
+	for (const auto& w : c.at("widths").items) lo.emplace_back((int)w.asNumber(), P, (int)c.at("H").asNumber());
+	return lo;
+}
+
+// widths, the knob encoder and spectral norm: init, output, loss and gradients against PyTorch
+static void testFeatures() {
+	const Json& meta = reference().at("batch");
+	Batch b = fixtureBatch(meta, false);
+	b.B = 2;
+	b.audio.resize(2 * b.T);
+	b.target.resize(2 * b.T);
+	b.knobs.resize(4);
+	for (const auto& [name, c] : reference().at("features").members) {
+		const auto lo = featureLayouts(c, 2);
+		const int nt = (int)lo.size();
+		TorchRng rng(42);
+		std::vector<std::vector<float>> w(nt);
+		std::vector<int> order = {0, nt - 1};
+		for (int i = 1; i < nt - 1; i++) order.push_back(i);
+		for (int i : order) w[i] = initWeights(lo[i], rng);
+		std::vector<Spectral> sn(nt);
+		const bool spectral = c.at("spectral").boolean;
+		if (spectral)
+			for (int i = 0; i < nt; i++) sn[i].init(lo[i], w[i], rng);
+		// the generator is where torch's is afterwards
+		int off = 0;
+		for (const auto& v : c.at("next_draw").items) off += (long)(rng.next32() % 1000000) != (long)v.asNumber();
+		below(name + ": generator draws differing after init", off, 0);
+		std::vector<std::vector<float>> eff(nt), grad;
+		for (int i = 0; i < nt; i++) {
+			if (spectral) sn[i].iterate(lo[i], w[i]);
+			eff[i] = sn[i].apply(lo[i], w[i]);
+		}
+		Engine e(lo, 3);
+		const double total = e.step(eff, b, LossConfig(), grad);
+		double ref = 0;
+		for (int i = 0; i < nt; i++) {
+			const std::string tier = "w" + std::to_string(lo[i].C);
+			double m = 0;
+			const auto init = f32("feat_" + name + "_init_" + tier);
+			check(init.size() == w[i].size(), name + ": weight count " + tier, (double)w[i].size(), (double)init.size());
+			for (size_t k = 0; k < std::min(init.size(), w[i].size()); k++)
+				m = std::max(m, (double)std::fabs(init[k] - w[i][k]));
+			below(name + ": init max abs diff " + tier, m, 1e-6);
+			std::vector<float> y;
+			e.forward(i, eff[i], b, y);
+			below(name + ": output rel L2 " + tier, relL2(y, f32("feat_" + name + "_output_" + tier)), 5e-6);
+			sn[i].chain(lo[i], w[i], grad[i]);
+			below(name + ": gradient rel L2 " + tier, relL2(grad[i], f32("feat_" + name + "_grad_" + tier)), 5e-5);
+			ref += c.at("loss").items[i].asNumber();
+		}
+		below(name + ": summed loss rel error", maxRel(total, ref), 1e-5);
+	}
+
+	// export with the knob encoder: same fields as param_train, and it reads back
+	const std::string toy = toyDataset();
+	const Dataset ds(toy, 4096, 0.1, true);
+	std::vector<Layout> lo = {Layout(4, 2, 6), Layout(8, 2, 6)};
+	TorchRng rng(42);
+	std::vector<std::vector<float>> w;
+	for (const auto& l : lo) w.push_back(initWeights(l, rng));
+	Engine e(lo, 4);
+	const Json got = exportNam(e, w, ds.config, ds.input);
+	compareJson(got, reference().at("export_cond"), "export_nam (cond_encoder)");
+	fs::create_directories(work);
+	writeFileAtomic(work + "/c.param.nam", got.dump());
+	const NamModel m = readNam(work + "/c.param.nam");
+	check(m.weights == w && m.layouts[0].H == 6, "cond_encoder weights round-trip exactly through the file", 0, 0);
+}
+
+static void testReports() {
+	const Json& r = reference().at("reports");
+	const std::string toy = toyDataset();
+	const Dataset ds(toy, 4096, 0.1, true);
+	Engine e(twoTiers(2), 4);
+	const auto w = fixtureModel();
+	const std::vector<float> clip(ds.input.begin(), ds.input.begin() + std::min<size_t>(ds.input.size(), 48000));
+	std::vector<std::string> names;
+	for (const auto& n : r.at("names").items) names.push_back(n.asString());
+	std::vector<std::vector<double>> knobs;
+	for (long c = 0; c < ds.numCombos(); c++) knobs.push_back(ds.knobValues(c));
+	for (int i = 0; i < 2; i++) {
+		const std::string tier = i ? "w8" : "w4";
+		const auto s = paramSensitivity(e, i, w[i], clip);
+		double m = 0;
+		for (size_t p = 0; p < s.size(); p++) m = std::max(m, maxRel(s[p], r.at("sensitivity").items[i].items[p].asNumber()));
+		below("sensitivity max rel error " + tier, m, 1e-5);
+		const auto esr = perComboEsr(e, i, w[i], ds);
+		std::vector<double> want;
+		for (const auto& v : r.at("esr").items[i].items) want.push_back(v.asNumber());
+		m = esr.size() == want.size() ? 0 : 1;
+		for (size_t c = 0; c < std::min(esr.size(), want.size()); c++) m = std::max(m, maxRel(esr[c], want[c]));
+		below("per-combo ESR max rel error " + tier, m, 1e-5);
+		// text formats, on param_train's own numbers
+		check(perComboSummary(names, knobs, want, tier) == r.at("summary").items[i].asString(), "summary text " + tier, 0, 0);
+		check(perComboCsv(names, knobs, want) == r.at("csv").items[i].asString(), "per_combo_esr csv text " + tier, 0, 0);
+		check(outputDifference(e, i, w[i], w[i]) == 0, "round-trip difference of identical weights " + tier, 0, 0);
+	}
+	int bad = 0;
+	for (const auto& p : r.at("repr").items) bad += pythonFloat(p.items[0].asNumber()) != p.items[1].asString();
+	below("floats formatted unlike Python repr", bad, 0);
+}
+
+// whole param_train runs with the optional features: metrics.csv and the guard's messages
+static void testFeatureRuns() {
+	const std::string toy = toyDataset();
+	for (const auto& [name, run] : reference().at("feature_runs").members) {
+		const std::string dir = work + "/" + name;
+		fs::remove_all(dir);
+		auto options = [&](const std::string& tag, const Json& args, const std::string& init) {
+			fs::create_directories(dir + "/" + tag);
+			std::vector<std::string> a = {"--dataset", toy, "--output", dir + "/" + tag + ".param.nam", "--checkpoint-dir",
+			                              dir + "/" + tag, "--threads", "4"};
+			for (const auto& x : args.items) a.push_back(x.asString());
+			if (!init.empty()) a.insert(a.end(), {"--init-from", init});
+			return parseOptions(a);
+		};
+		std::string init;
+		if (!run.at("source").items.empty()) {
+			train(options("source", run.at("source"), ""));
+			init = dir + "/source/latest.ckpt";
+		}
+		const Options o = options("main", run.at("args"), init);
+		const auto& ref = run.at("metrics").items;
+		const long epochs = (long)ref.size() - 1;
+		std::fflush(stderr);
+		const std::string logPath = dir + "/stderr.txt";
+		const int saved = dup(2);
+		FILE* f = std::fopen(logPath.c_str(), "w");
+		dup2(fileno(f), 2);
+		if (o.epochs == 0) trainUntil(o, epochs);
+		else train(o);
+		std::fflush(stderr);
+		dup2(saved, 2);
+		close(saved);
+		std::fclose(f);
+
+		const auto rows = parseCsv(readFile(dir + "/main/metrics.csv"));
+		check((long)rows.size() - 1 >= epochs, name + ": epochs in metrics.csv", (double)rows.size() - 1, (double)epochs);
+		bool header = rows[0].size() == ref[0].items.size();
+		for (size_t c = 0; header && c < ref[0].items.size(); c++) header &= rows[0][c] == ref[0].items[c].asString();
+		check(header, name + ": metrics.csv header", 0, 0);
+		if (!header) continue;
+		const size_t lr = std::find(rows[0].begin(), rows[0].end(), "lr") - rows[0].begin();
+		double err = 0;
+		int bad = 0;
+		for (size_t r = 1; r < std::min<size_t>(rows.size(), ref.size()); r++) {
+			for (size_t c = 1; c < rows[0].size(); c++) {
+				if (c == lr + 1) continue; // elapsed_s
+				const std::string want = ref[r].items[c].asString();
+				if (c >= lr) bad += rows[r][c] != want;
+				else if (want == "nan" || want == "inf") bad += rows[r][c].find(want) == std::string::npos;
+				else err = std::max(err, maxRel(std::stod(rows[r][c]), std::stod(want)));
+			}
+		}
+		// a warm start continues from this trainer's own source run; spectral norm amplifies that small difference
+		below(name + ": loss / ESR max rel difference", err, name == "initspectral" ? 1e-2 : 5e-3);
+		below(name + ": lr / cycle / eta_max / nan cells differing", bad, 0);
+
+		std::vector<std::string> guard;
+		std::istringstream log(readFile(logPath));
+		for (std::string line; std::getline(log, line);) {
+			const size_t at = line.find_first_not_of(' ');
+			if (at != std::string::npos && (line.compare(at, 9, "[rollback") == 0 || line.compare(at, 7, "[guard]") == 0))
+				guard.push_back(line.substr(at));
+		}
+		// ESR values in the messages carry four digits and may differ in the last one: compare the rest
+		auto words = [](std::string s) {
+			static const std::regex number(R"((val ESR|vs best) [^,; ]+)");
+			return std::regex_replace(s, number, "$1 #");
+		};
+		const auto& want = run.at("guard").items;
+		int differ = std::abs((int)want.size() - (int)guard.size());
+		for (size_t i = 0; i < std::min(want.size(), guard.size()); i++)
+			if (words(guard[i]) != words(want[i].asString())) {
+				differ++;
+				std::printf("     ours  %s\n     torch %s\n", guard[i].c_str(), want[i].asString().c_str());
+			}
+		below(name + ": guard messages differing (of " + std::to_string(want.size()) + ")", differ, 0);
+	}
+}
+
 int main(int argc, char** argv) {
 	if (argc < 5) {
 		std::fprintf(stderr, "usage: pnam-tests GROUP FIXTURES TOY_TOOL WORK\n");
@@ -485,6 +728,7 @@ int main(int argc, char** argv) {
 	work = argv[4];
 	const std::map<std::string, void (*)()> groups = {
 	    {"model", testModel}, {"loss", testLoss},           {"init", testInit},     {"rng", testRng},
+	    {"features", testFeatures}, {"reports", testReports}, {"feature_runs", testFeatureRuns},
 	    {"optim", testOptim}, {"schedule", testSchedule},   {"sampling", testSampling},
 	    {"export", testExport}, {"runs", testRuns},         {"resume", testResume}, {"options", testOptions}};
 	try {

@@ -38,7 +38,7 @@ public:
 
 	// Returns the loss summed over tiers; grad[i] is resized to tier i's weight count.
 	double step(const std::vector<std::vector<float>>& w, const Batch& b, const LossConfig& cfg,
-	            std::vector<std::vector<float>>& grad);
+	            std::vector<std::vector<float>>& grad, const std::vector<char>& frozen = {});
 	EvalResult evaluate(const std::vector<std::vector<float>>& w, const Batch& b, const LossConfig& cfg);
 	// forward of one tier over the batch
 	void forward(int tier, const std::vector<float>& w, const Batch& b, std::vector<float>& out);

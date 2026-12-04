@@ -17,13 +17,14 @@ void AdamW::init(const std::vector<Layout>& tiers) {
 }
 
 void AdamW::step(std::vector<std::vector<float>>& w, const std::vector<std::vector<float>>& g,
-                 const std::vector<Layout>& tiers) {
+                 const std::vector<Layout>& tiers, const std::vector<char>& frozen) {
 	steps++;
 	const double bc1 = 1 - std::pow(BETA1, steps), bc2 = 1 - std::pow(BETA2, steps);
 	const float b1 = static_cast<float>(BETA1), b2 = static_cast<float>(BETA2);
 	const float c1 = static_cast<float>(1 - BETA1), c2 = static_cast<float>(1 - BETA2);
 	const float sqrtBc2 = static_cast<float>(std::sqrt(bc2)), eps = static_cast<float>(EPS);
 	for (size_t i = 0; i < tiers.size(); i++) {
+		if (!frozen.empty() && frozen[i]) continue;
 		const auto film = tiers[i].filmMask();
 		const auto live = tiers[i].trainableMask();
 		float decay[2], stepSize[2];
@@ -44,19 +45,34 @@ void AdamW::step(std::vector<std::vector<float>>& w, const std::vector<std::vect
 	}
 }
 
-double clipGradNorm(std::vector<std::vector<float>>& grad, const std::vector<Layout>& tiers, double maxNorm) {
-	double sum = 0;
-	for (size_t i = 0; i < tiers.size(); i++) {
+std::vector<double> clipGradNorm(std::vector<std::vector<float>>& grad, const std::vector<Layout>& tiers, double maxNorm,
+                                 bool perTier, const std::vector<char>& frozen) {
+	auto isFrozen = [&](size_t i) { return !frozen.empty() && frozen[i]; };
+	auto addSquares = [&](size_t i, double& sum) {
 		const auto live = tiers[i].trainableMask();
 		for (size_t p = 0; p < grad[i].size(); p++)
 			if (live[p]) sum += static_cast<double>(grad[i][p]) * grad[i][p];
+	};
+	auto scale = [&](size_t i, double norm) {
+		const double coef = maxNorm / (norm + 1e-6);
+		const float c = static_cast<float>(std::min(coef, 1.0)); // a NaN norm stays NaN, as in torch
+		for (auto& x : grad[i]) x *= c;
+	};
+	std::vector<double> norms;
+	double sum = 0;
+	for (size_t i = 0; i < tiers.size(); i++) {
+		if (perTier) sum = 0;
+		if (!isFrozen(i)) addSquares(i, sum);
+		if (perTier) {
+			norms.push_back(std::sqrt(sum));
+			scale(i, norms.back());
+		}
 	}
-	const double norm = std::sqrt(sum);
-	const double coef = maxNorm / (norm + 1e-6);
-	const float c = static_cast<float>(std::min(coef, 1.0)); // a NaN norm stays NaN, as in torch
-	for (auto& g : grad)
-		for (auto& x : g) x *= c;
-	return norm;
+	if (!perTier) {
+		norms.push_back(std::sqrt(sum));
+		for (size_t i = 0; i < tiers.size(); i++) scale(i, norms[0]);
+	}
+	return norms;
 }
 
 } // namespace pnam

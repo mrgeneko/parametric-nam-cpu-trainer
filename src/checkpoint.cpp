@@ -28,7 +28,10 @@ void saveCheckpoint(const std::string& path, const Checkpoint& c) {
 	for (int w : c.widths) widths.push(Json(w));
 	for (double e : c.bestEsr) best.push(Json(e));
 	for (const auto& s : c.bestState) has.push(Json(!s.empty()));
-	h.set("widths", widths).set("best_esr", best).set("has_best_state", has);
+	h.set("widths", widths).set("best_esr", best).set("has_best_state", has).set("cond_hidden", c.condHidden);
+	Json sizes = Json::array();
+	for (const auto& s : c.spectral) sizes.push(Json(static_cast<long>(s.size())));
+	h.set("spectral_sizes", sizes);
 	Json o = Json::object();
 	o.set("lr", pair(c.opt.lr)).set("initial_lr", pair(c.opt.initialLr)).set("steps", Json(c.opt.steps));
 	h.set("optimizer", o);
@@ -50,6 +53,7 @@ void saveCheckpoint(const std::string& path, const Checkpoint& c) {
 	putBlob(out, c.opt.v);
 	for (const auto& st : c.bestState)
 		if (!st.empty()) putBlob(out, st);
+	putBlob(out, c.spectral);
 	writeFileAtomic(path, out);
 }
 
@@ -66,10 +70,11 @@ Checkpoint loadCheckpoint(const std::string& path) {
 	Checkpoint c;
 	c.epoch = static_cast<long>(h.at("epoch").asNumber());
 	c.numParams = static_cast<int>(h.at("num_params").asNumber());
+	if (const Json* j = h.find("cond_hidden")) c.condHidden = static_cast<int>(j->asNumber());
 	std::vector<Layout> lo;
 	for (const auto& w : h.at("widths").items) {
 		c.widths.push_back(static_cast<int>(w.asNumber()));
-		lo.emplace_back(c.widths.back(), c.numParams);
+		lo.emplace_back(c.widths.back(), c.numParams, c.condHidden);
 	}
 	auto getBlob = [&](Weights& w) {
 		w.clear();
@@ -106,6 +111,14 @@ Checkpoint loadCheckpoint(const std::string& path) {
 		c.bestState.emplace_back();
 		if (present.boolean) getBlob(c.bestState.back());
 	}
+	if (const Json* sizes = h.find("spectral_sizes"))
+		for (const auto& j : sizes->items) {
+			const size_t k = static_cast<size_t>(j.asNumber());
+			if (k * sizeof(float) > data.size() - pos) throw fail("truncated");
+			c.spectral.emplace_back(k);
+			std::memcpy(c.spectral.back().data(), data.data() + pos, k * sizeof(float));
+			pos += k * sizeof(float);
+		}
 	if (pos != data.size()) throw fail("unexpected trailing data");
 	return c;
 }

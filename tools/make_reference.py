@@ -222,5 +222,140 @@ for name, extra in runs.items():
         rows = list(csv.reader(open(f'{d}/ck/metrics.csv')))
     meta['runs'][name] = {'args': base + extra, 'metrics': rows, 'crops': [list(c) for c in log]}
 
+# --- optional features: widths, knob encoder, spectral norm
+def tier_params(m):
+    """one tier's parameters in export order (spectral norm: the unnormalised weights)"""
+    def w(mod):
+        return mod.parametrizations.weight.original if hasattr(mod, 'parametrizations') else mod.weight
+    v = []
+    if m.cond_enc is not None:
+        for lin in m.cond_enc.linears:
+            v += [lin.weight, lin.bias]
+    v.append(m.rechannel.weight)
+    for l in m.layers:
+        v += [w(l.conv), l.conv.bias, w(l.mixin), w(l.l1x1), l.l1x1.bias, l.film.net.weight, l.film.net.bias]
+    return v + [m.head.weight, m.head.bias, m.head_scale]
+
+
+def flat(m, grad=False):
+    return torch.cat([((p.grad if p.grad is not None else torch.zeros_like(p)) if grad else p).detach().flatten()
+                      for p in tier_params(m)]).numpy()
+
+
+xs = torch.from_numpy(x[:2]).double()[:, None]
+ys = torch.from_numpy(y[:2]).double()[:, None]
+ks = torch.from_numpy(k[:2]).double()
+meta['features'] = {}
+cases = {'cond': dict(widths=[4, 8], cond_hidden=6), 'widths': dict(widths=[3, 5, 8]),
+         'wide': dict(widths=[1, 12, 20]), 'spectral': dict(widths=[4, 8], spectral_norm=True),
+         'spectralcond': dict(widths=[2, 8], spectral_norm=True, cond_hidden=3)}
+for name, kw in cases.items():
+    torch.set_default_dtype(torch.float32)
+    torch.manual_seed(42)
+    model = pt.SlimmableParametricA2(P, **kw)
+    for w, m in zip(kw['widths'], model.submodels):
+        f32(f'feat_{name}_init_w{w}', flat(m))
+    next_draw = torch.randint(0, 1000000, (4,)).tolist()
+    pt._HANN_CACHE.clear()
+    torch.set_default_dtype(torch.float64)
+    model = model.double()
+    model.train()
+    crit = pt.ParamLoss()
+    cache = crit.precompute(ys)
+    per = []
+    for w, m in zip(kw['widths'], model.submodels):
+        pred = m(xs, ks)            # with spectral norm: one power iteration, then forward
+        loss = crit(pred, ys, cache)
+        loss.backward()
+        per.append(loss.item())
+        f32(f'feat_{name}_output_w{w}', pred.detach()[:, 0].numpy())
+        f32(f'feat_{name}_grad_w{w}', flat(m, True))
+    meta['features'][name] = {'widths': kw['widths'], 'H': kw.get('cond_hidden', 0),
+                              'spectral': kw.get('spectral_norm', False), 'loss': per, 'next_draw': next_draw}
+torch.set_default_dtype(torch.float32)
+pt._HANN_CACHE.clear()
+
+# export_nam with the knob encoder
+ds = pt.ParamDataset(str(a.toy), crop_len=4096)
+torch.manual_seed(42)
+model = pt.SlimmableParametricA2(2, widths=[4, 8], cond_hidden=6)
+nam = model.export_nam(ds.config, {'version': '0.7.0'}, sample_rate=48000, input_audio=ds.inp)
+for sm in nam['config']['submodels']:
+    sm['model'].pop('weights')
+meta['export_cond'] = nam
+
+# --- end-of-run reports, on initial weights
+import soundfile as sf
+import per_combo_esr as pce
+model = build(2, 42)
+sweep = sf.read(str(a.toy / 'sweep.wav'))[0][:48000]
+meta['reports'] = {'sensitivity': [], 'esr': [], 'summary': [], 'csv': []}
+for w, m in zip((4, 8), model.submodels):
+    s = pt.param_sensitivity(m, 'cpu', sweep)
+    meta['reports']['sensitivity'].append([s['param_0'], s['param_1']])
+    res = pce.compute_per_combo_esr(m, ds.inp, ds.outputs, ds.samples, ds.param_names, 'cpu')
+    meta['reports']['knobs'] = [[r[n] for n in ds.param_names] for r in res]
+    meta['reports']['esr'].append([r['esr'] for r in res])
+    meta['reports']['summary'].append(pce.summarize(res, f'w{w}'))
+    with tempfile.TemporaryDirectory() as d:
+        pce.write_csv(res, ds.param_names, Path(d) / 'x.csv')
+        meta['reports']['csv'].append((Path(d) / 'x.csv').read_bytes().decode())
+meta['reports']['names'] = list(ds.param_names)
+meta['reports']['repr'] = [[v, repr(v)] for v in
+                           (0.0, 1.0, 0.1, 100.0, 1e-5, 1.5e-7, 1234567.0, 1e16, 1.2345e22, 0.0001, 2 / 3)]
+
+# --- whole runs with the optional features
+base_f = ['--batch-size', '4', '--crop-len', '4096', '--steps-per-epoch', '5', '--device', 'cpu', '--seed', '5',
+          '--skip-param-sensitivity', '--skip-per-combo-esr']
+feature_runs = {
+    'cond': ['--epochs', '4', '--cond-hidden', '6'],
+    'spectral': ['--epochs', '4', '--spectral-norm'],
+    'widths': ['--epochs', '3', '--widths', '3,5,8'],
+    'single': ['--epochs', '3', '--widths', '6'],
+    'boostclip': ['--epochs', '4', '--knob-boost', 'Gain=3', '--per-tier-clip', '--clip-norm', '0.5'],
+    'boost': ['--epochs', '4', '--knob-boost', 'Tone=4,Gain=0.5', '--cond-hidden', '3'],
+    'freeze': ['--epochs', '4', '--freeze-tiers', 'lite'],
+    # factors below 1 make any epoch without a large improvement count as diverged, so the guard
+    # acts at an ordinary learning rate where the two trainers' numbers stay comparable
+    'rollback': ['--epochs', '14', '--rollback-factor', '0.8', '--rollback-every', '1', '--rollback-patience', '2',
+                 '--rollback-lr-recover', '1', '--max-rollbacks', '3'],
+    'rollbackrecover': ['--epochs', '9', '--lr', '3e-3', '--rollback-factor', '0.7', '--rollback-every', '1',
+                        '--rollback-lr-recover', '1', '--max-rollbacks', '3'],
+    'rollbackopen': ['--epochs', '0', '--restart-period', '3', '--restart-max-period', '6', '--stale-epochs', '0',
+                     '--stale-cycles', '9', '--rollback-factor', '0.8', '--rollback-every', '1'],
+    'nonfinite': ['--epochs', '3', '--lr', '1e30', '--skip-nonfinite-grad'],
+    'initfrom': ['--epochs', '3'],
+    'initspectral': ['--epochs', '3', '--spectral-norm', '--freeze-tiers', 'lite'],
+}
+meta['feature_runs'] = {}
+for name, extra in feature_runs.items():
+    with tempfile.TemporaryDirectory() as d:
+        def run(tag, more):
+            sys.argv = ['param_train.py', '--dataset', str(a.toy), '--output', f'{d}/{tag}.param.nam',
+                        '--checkpoint-dir', f'{d}/{tag}'] + base_f + more
+            stop = pt.should_stop
+            count = [0]
+            def should_stop(_):
+                count[0] += 1
+                return count[0] >= 10
+            pt.should_stop = should_stop
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                pt.main()
+            pt.should_stop = stop
+            return list(csv.reader(open(f'{d}/{tag}/metrics.csv'))), err.getvalue()
+        source = None
+        if name.startswith('init'):
+            source = ['--epochs', '2']
+            run('source', source)
+            more = extra + ['--init-from', f'{d}/source/latest.pt']
+        else:
+            more = extra
+        rows, err = run('main', more)
+    meta['feature_runs'][name] = {'args': base_f + extra, 'source': base_f + source if source else [], 'metrics': rows,
+                                  'guard': [l.strip() for l in err.splitlines()
+                                            if l.strip().startswith(('[rollback', '[guard]'))]}
+    print(name, rows[-1][:8], meta['feature_runs'][name]['guard'][:6])
+
 (out / 'reference.json').write_text(json.dumps(meta, separators=(',', ':')))
 print('wrote', out)

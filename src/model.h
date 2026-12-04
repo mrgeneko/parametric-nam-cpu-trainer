@@ -11,6 +11,7 @@ namespace pnam {
 
 constexpr int NL = 23;
 constexpr int HEAD_KERNEL = 16;
+constexpr int MAX_CHANNELS = 32;
 constexpr int KERNEL[NL] = {6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 15, 15, 6, 6, 6, 6, 6, 6, 6};
 constexpr int DILATION[NL] = {1, 3, 7, 17, 41, 101, 239, 1, 3, 7, 17, 41, 101, 239, 1, 13, 1, 3, 7, 17, 41, 101, 239};
 
@@ -19,13 +20,15 @@ int historyLength();
 
 struct Layout {
 	int C = 0, P = 0; // channels, knob count
+	int H = 0, D = 0; // --cond-hidden units (0 = none) and the width FiLM sees, P + H
+	size_t enc1 = 0, enc1b = 0, enc2 = 0, enc2b = 0; // knob encoder: two Linears, first in the export order
 	size_t rech = 0, head = 0, total = 0;
 	struct Layer { size_t conv, convb, mix, l1, l1b, film, filmb; } l[NL];
 	Layout() = default;
-	Layout(int channels, int numParams);
+	Layout(int channels, int numParams, int condHidden = 0);
 	// [offset, size) of each tensor, export order
 	std::vector<std::pair<size_t, size_t>> tensors() const;
-	// true for FiLM weights and biases (the boosted learning-rate group)
+	// true for FiLM and encoder weights and biases (the boosted learning-rate group)
 	std::vector<char> filmMask() const;
 	// false for the last layer's l1x1, which never receives a gradient
 	std::vector<char> trainableMask() const;
@@ -46,7 +49,7 @@ public:
 	                    float* grad, float* y) = 0;
 };
 
-// channels must be 4 or 8
+// 1 to MAX_CHANNELS channels; 4, 8, 16 and 32 use the kernels at their own width
 std::unique_ptr<Tier> makeTier(const Layout& lo, size_t T);
 
 } // namespace pnam

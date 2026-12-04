@@ -84,7 +84,7 @@ static double meanEnergy(const std::vector<Target>& t) {
 }
 
 double Engine::step(const std::vector<std::vector<float>>& w, const Batch& b, const LossConfig& cfg,
-                    std::vector<std::vector<float>>& grad) {
+                    std::vector<std::vector<float>>& grad, const std::vector<char>& frozen) {
 	const auto targets = prepare(b, cfg);
 	const double me = meanEnergy(targets);
 	const int NT = static_cast<int>(lo_.size()), P = lo_[0].P;
@@ -95,6 +95,12 @@ double Engine::step(const std::vector<std::vector<float>>& w, const Batch& b, co
 		const long e = task % b.B;
 		const size_t slot = static_cast<size_t>(i) * b.B + e;
 		g[slot].assign(lo_[i].total, 0.f);
+		if (!frozen.empty() && frozen[i]) {
+			std::vector<float> y(b.T);
+			tier(wk, i, b.T).forward(w[i].data(), &b.audio[e * b.T], &b.knobs[e * P], y.data());
+			loss[slot] = wk.loss.eval(cfg, y.data(), b.T, targets[e], me, b.B, nullptr);
+			return;
+		}
 		LossFn fn = [&](const float* y, float* dy) {
 			return wk.loss.eval(cfg, y, b.T, targets[e], me, b.B, dy);
 		};

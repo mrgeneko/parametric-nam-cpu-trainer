@@ -26,6 +26,10 @@ public:
 	long numCombos() const { return static_cast<long>(knobs_.size() / paramNames.size()); }
 	long cropLen() const { return crop_; }
 	const float* knobs(long combo) const { return &knobs_[combo * paramNames.size()]; }
+	std::vector<double> knobValues(long combo) const { // as written in params.csv
+		const auto from = values_.begin() + combo * static_cast<long>(paramNames.size());
+		return {from, from + paramNames.size()};
+	}
 	const float* output(long combo) const { return outputs_ + static_cast<size_t>(combo) * outLen_; }
 	long signalLength() const;          // usable samples: min(input, output row)
 	const std::vector<std::pair<long, long>>& holdoutBlocks() const { return holdout_; }
@@ -36,6 +40,7 @@ public:
 private:
 	long crop_;
 	std::vector<float> knobs_, loaded_;
+	std::vector<double> values_;
 	std::unique_ptr<MappedFile> map_;
 	const float* outputs_ = nullptr;
 	size_t outRows_ = 0, outLen_ = 0;

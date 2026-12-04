@@ -18,8 +18,11 @@
 #include "dataset.h"
 #include "engine.h"
 #include "export.h"
+#include "guard.h"
 #include "init.h"
+#include "report.h"
 #include "schedule.h"
+#include "spectral.h"
 
 namespace pnam {
 
@@ -28,9 +31,6 @@ namespace {
 std::atomic<bool> stopRequested{false};
 namespace fs = std::filesystem;
 
-constexpr int WIDTHS[2] = {4, 8};
-constexpr const char* LABEL[2] = {"lite", "full"};
-constexpr int NT = 2, FULL = 1;
 constexpr double INF = std::numeric_limits<double>::infinity();
 
 std::string format(const char* f, double v) {
@@ -83,9 +83,28 @@ struct Run {
 	Schedule sched;
 	std::vector<long> trainIdx, valIdx;
 	std::unique_ptr<FixedWindows> windows;
-	std::vector<double> bestEsr = std::vector<double>(NT, INF);
-	std::vector<Weights> bestState = std::vector<Weights>(NT);
+	// per tier, ascending width; the last one is "full"
+	std::vector<std::string> labels, wlabel;
+	int nt = 0, full = 0;
+	std::vector<char> frozen;
+	std::vector<Spectral> spectral;
+	std::vector<double> bestEsr;
+	std::vector<Weights> bestState; // the weights every tier ran on at tier i's best epoch
+	DivergenceGuard guard;
+	long skippedSteps = 0;
+	struct Snapshot {
+		Weights model;
+		AdamW adam;
+		std::vector<Spectral> spectral;
+	} snapshot;
 	Json captureChain;
+
+	// the weights the model runs on (spectral norm applied)
+	Weights effective() const {
+		Weights w;
+		for (int i = 0; i < nt; i++) w.push_back(spectral[i].apply(layouts[i], model[i]));
+		return w;
+	}
 
 	Batch emptyBatch(int B) const {
 		Batch b;
@@ -103,6 +122,19 @@ struct Run {
 		return b;
 	}
 
+	// gradient hook of --knob-boost: the knob's column in every FiLM weight
+	void boost(std::vector<std::vector<float>>& grad) const {
+		for (const auto& [name, mult] : opt.knobBoost) {
+			const auto it = std::find(ds->paramNames.begin(), ds->paramNames.end(), name);
+			const size_t col = it - ds->paramNames.begin();
+			for (int i = 0; i < nt; i++)
+				for (int l = 0; l < NL; l++)
+					for (int r = 0; r < 2 * layouts[i].C; r++)
+						grad[i][layouts[i].l[l].film + static_cast<size_t>(r) * layouts[i].D + col] *=
+						    static_cast<float>(mult);
+		}
+	}
+
 	double trainEpoch(long epoch) {
 		const long steps = opt.stepsPerEpoch;
 		const int B = static_cast<int>(opt.batchSize);
@@ -112,9 +144,25 @@ struct Run {
 		long windowStart = 0;
 		for (long step = 0; step < steps; step++) {
 			const Batch batch = makeBatch(&plan[step * B], B);
-			const double l = engine->step(model, batch, loss, grad);
-			if (opt.clipNorm > 0) clipGradNorm(grad, layouts, opt.clipNorm);
-			adam.step(model, grad, layouts);
+			double l;
+			if (opt.spectralNorm) {
+				for (int i = 0; i < nt; i++)
+					if (spectral[i].on()) spectral[i].iterate(layouts[i], model[i]);
+				l = engine->step(effective(), batch, loss, grad, frozen);
+				for (int i = 0; i < nt; i++) spectral[i].chain(layouts[i], model[i], grad[i]);
+			} else {
+				l = engine->step(model, batch, loss, grad, frozen);
+			}
+			boost(grad);
+			if (opt.clipNorm > 0 || opt.skipNonfiniteGrad) {
+				const auto norms = clipGradNorm(grad, layouts, opt.clipNorm > 0 ? opt.clipNorm : INF, opt.perTierClip, frozen);
+				if (opt.skipNonfiniteGrad &&
+				    !std::all_of(norms.begin(), norms.end(), [](double n) { return std::isfinite(n); })) {
+					skippedSteps++;
+					continue; // the step is dropped and its loss is not counted
+				}
+			}
+			adam.step(model, grad, layouts, frozen);
 			total += l;
 			window += l;
 			if ((step + 1) % 10 == 0) {
@@ -127,6 +175,42 @@ struct Run {
 		return total / steps;
 	}
 
+	// DivergenceGuard's part of the epoch, run after the validation and the scheduler step
+	void guardEpoch(long epoch, const std::vector<double>& esr) {
+		std::vector<int> bad;
+		const bool trigger = guard.shouldRollback(esr, bestEsr, bad);
+		std::string names; // as Python prints the list of labels
+		for (int i : bad) names += (names.empty() ? "['" : ", '") + labels[i] + "'";
+		names += "]";
+		if (trigger && guard.canRollback()) {
+			const long back = guard.snapEpoch;
+			model = snapshot.model;
+			adam = snapshot.adam;
+			spectral = snapshot.spectral;
+			guard.rolledBack();
+			for (double& lr : adam.lr) lr *= guard.lrScale;
+			std::string what;
+			for (int i : bad)
+				what += (what.empty() ? "" : ", ") + labels[i] + " val ESR " + format("%.4g", esr[i]) + " vs best " +
+				        format("%.4g", bestEsr[i]);
+			std::fprintf(stderr, "  [rollback %ld/%ld] epoch %ld: %s; restored the epoch-%ld weights, lr x%g\n",
+			             guard.rollbacks, guard.maxRollbacks, epoch, what.c_str(), back, guard.lrScale);
+		} else if (trigger) {
+			std::fprintf(stderr, "  [rollback] epoch %ld: %s diverged but no rollback is left (snapshot %s, used %ld/%ld)\n",
+			             epoch, names.c_str(), guard.snapEpoch >= 0 ? "True" : "False", guard.rollbacks, guard.maxRollbacks);
+		} else if (!bad.empty()) {
+			std::fprintf(stderr, "  [rollback] epoch %ld: %s beyond %gx best (%ld/%ld epochs); waiting\n", epoch,
+			             names.c_str(), guard.factor, guard.badStreak, guard.patience);
+		} else {
+			if (guard.wantSnapshot(epoch, esr, bestEsr)) snapshot = {model, adam, spectral};
+			if (guard.recoverLr()) {
+				for (double& lr : adam.lr) lr /= guard.lrScale;
+				std::fprintf(stderr, "  [rollback] epoch %ld: %ld clean epochs; learning rate restored by x%g (%ld cut(s) left)\n",
+				             epoch, guard.recoverAfter, 1 / guard.lrScale, guard.cuts);
+			}
+		}
+	}
+
 	bool fixedWindows() const { return opt.fixedValWindows || ds->holdoutBlocks().size() > 0; }
 
 	// param_train.validate: mean over batches and passes
@@ -134,10 +218,11 @@ struct Run {
 		const auto plan = planValidation(*ds, valIdx, opt.batchSize, opt.valPasses,
 		                                 fixedWindows() ? windows.get() : nullptr, torch, numpy);
 		double total = 0;
-		std::vector<double> esr(NT, 0);
+		std::vector<double> esr(nt, 0);
+		const Weights w = effective();
 		for (const auto& crops : plan) {
-			const EvalResult r = engine->evaluate(model, makeBatch(crops.data(), static_cast<int>(crops.size())), loss);
-			for (int i = 0; i < NT; i++) {
+			const EvalResult r = engine->evaluate(w, makeBatch(crops.data(), static_cast<int>(crops.size())), loss);
+			for (int i = 0; i < nt; i++) {
 				total += r.loss[i];
 				esr[i] += r.esr[i];
 			}
@@ -147,6 +232,10 @@ struct Run {
 	}
 
 	void writeNam(const Weights& w, const std::string& path) {
+		// param_train's export builds a fresh ParametricA2 to bake each spectral-norm tier into; its (discarded)
+		// initial values come from the generator the sampler also uses
+		for (int i = 0; i < nt; i++)
+			if (spectral[i].on()) initWeights(layouts[i], torch);
 		writeFileAtomic(path, exportNam(*engine, w, ds->config, ds->input).dump());
 	}
 
@@ -154,8 +243,11 @@ struct Run {
 		Checkpoint c;
 		c.epoch = epoch;
 		c.numParams = ds->numParams();
-		c.widths.assign(WIDTHS, WIDTHS + NT);
+		c.widths = opt.widths;
+		c.condHidden = static_cast<int>(opt.condHidden);
 		c.model = model;
+		if (opt.spectralNorm)
+			for (const auto& s : spectral) c.spectral.push_back(s.uv);
 		c.opt = adam;
 		c.sched = sched;
 		c.bestEsr = bestEsr;
@@ -171,8 +263,8 @@ struct Run {
 
 	// best weights of every tier spliced into one model
 	Weights compose() const {
-		Weights w = model;
-		for (int i = 0; i < NT; i++)
+		Weights w = effective();
+		for (int i = 0; i < nt; i++)
 			if (!bestState[i].empty()) w[i] = bestState[i][i];
 		return w;
 	}
@@ -186,6 +278,23 @@ int train(Options options) {
 	Run run;
 	run.opt = std::move(options);
 	Options& opt = run.opt;
+	const int nt = static_cast<int>(opt.widths.size()), full = nt - 1;
+	run.nt = nt;
+	run.full = full;
+	run.labels = opt.tierLabels();
+	for (int w : opt.widths) run.wlabel.push_back("w" + std::to_string(w));
+	run.bestEsr.assign(nt, INF);
+	run.bestState.resize(nt);
+	run.spectral.resize(nt);
+	run.frozen.assign(nt, 0);
+	for (int i = 0; i < nt; i++)
+		run.frozen[i] = std::count(opt.freezeTiers.begin(), opt.freezeTiers.end(), run.labels[i]) > 0;
+	run.guard.factor = opt.rollbackFactor;
+	run.guard.lrScale = opt.rollbackLrScale;
+	run.guard.every = opt.rollbackEvery;
+	run.guard.maxRollbacks = opt.maxRollbacks;
+	run.guard.patience = std::max(1L, opt.rollbackPatience);
+	run.guard.recoverAfter = opt.rollbackLrRecover;
 
 	const CapResult cap =
 	    resolveRestartMaxPeriod(opt.restartMaxGiven, opt.restartMaxPeriod, opt.restartPeriod, opt.restartMult);
@@ -235,10 +344,47 @@ int train(Options options) {
 	if (const auto parent = fs::path(opt.output).parent_path(); !parent.empty() && !fs::is_directory(parent))
 		throw std::runtime_error("output directory does not exist: " + parent.string());
 
-	for (int w : WIDTHS) run.layouts.emplace_back(w, ds.numParams());
-	for (const auto& lo : run.layouts) run.model.push_back(initWeights(lo, run.torch));
-	std::fprintf(stderr, "\nModel: widths 4 (%zu weights) and 8 (%zu weights), %d params\n", run.layouts[0].total,
-	             run.layouts[1].total, ds.numParams());
+	for (const auto& [name, mult] : opt.knobBoost)
+		if (std::find(ds.paramNames.begin(), ds.paramNames.end(), name) == ds.paramNames.end())
+			throw std::runtime_error("--knob-boost: unknown knob '" + name + "'");
+	for (int w : opt.widths) run.layouts.emplace_back(w, ds.numParams(), static_cast<int>(opt.condHidden));
+	// torch draws the narrowest tier, then the widest, then the middle ones
+	std::vector<int> order = {0};
+	if (nt > 1) order.push_back(full);
+	for (int i = 1; i < full; i++) order.push_back(i);
+	run.model.resize(nt);
+	for (int i : order) run.model[i] = initWeights(run.layouts[i], run.torch);
+	if (opt.spectralNorm && opt.initFrom.empty())
+		for (int i = 0; i < nt; i++) {
+			run.spectral[i].init(run.layouts[i], run.model[i], run.torch);
+			// param_train's weight_count() reads every wrapped weight once while still in training mode
+			run.spectral[i].iterate(run.layouts[i], run.model[i]);
+		}
+	std::string desc;
+	for (int i = 0; i < nt; i++)
+		desc += (i ? ", " : "") + run.wlabel[i] + " (" + std::to_string(run.layouts[i].total) + " weights)";
+	std::fprintf(stderr, "\nModel: %s, %d params\n", desc.c_str(), ds.numParams());
+	if (!opt.initFrom.empty()) {
+		std::fprintf(stderr, "Warm start (weights only) from %s ...\n", opt.initFrom.c_str());
+		const Checkpoint c = loadCheckpoint(opt.initFrom);
+		bool spectralSource = false;
+		for (const auto& s : c.spectral) spectralSource |= !s.empty();
+		if (c.numParams != ds.numParams() || c.widths != opt.widths || c.condHidden != opt.condHidden || spectralSource)
+			throw std::runtime_error("--init-from checkpoint does not fit this model (widths or knob count differ, "
+			                         "or it is a spectral-norm run)");
+		run.model = c.model;
+		std::string src;
+		for (size_t i = 0; i < c.bestEsr.size() && i < run.labels.size(); i++)
+			if (std::isfinite(c.bestEsr[i])) src += " " + run.labels[i] + "=" + format("%.6f", c.bestEsr[i]);
+		std::fprintf(stderr, "  Loaded weights (source run's best ESR:%s). Optimizer, schedule, and best-ESR tracking "
+		                     "start FRESH.\n", src.c_str());
+		// clip-then-fine-tune: wrap after loading, leaving frozen tiers as they were
+		if (opt.spectralNorm)
+			for (int i = 0; i < nt; i++)
+				if (!run.frozen[i]) run.spectral[i].init(run.layouts[i], run.model[i], run.torch);
+	}
+	for (int i = 0; i < nt; i++)
+		if (run.frozen[i]) std::fprintf(stderr, "  Frozen tier: %s (not trained)\n", run.labels[i].c_str());
 	const long threads = opt.threads ? opt.threads : std::max(1u, std::thread::hardware_concurrency());
 	run.engine = std::make_unique<Engine>(run.layouts, static_cast<int>(threads));
 	std::fprintf(stderr, "Device: cpu, %ld threads\n", threads);
@@ -261,7 +407,7 @@ int train(Options options) {
 	if (!opt.resume.empty()) {
 		std::fprintf(stderr, "Resuming from %s ...\n", opt.resume.c_str());
 		Checkpoint c = loadCheckpoint(opt.resume);
-		if (c.numParams != ds.numParams() || c.widths != std::vector<int>(WIDTHS, WIDTHS + NT))
+		if (c.numParams != ds.numParams() || c.widths != opt.widths || c.condHidden != opt.condHidden)
 			throw std::runtime_error("checkpoint does not fit this model (widths or knob count differ)");
 		if (const std::string why = chainMismatch(c.captureChain, run.captureChain); !why.empty())
 			throw std::runtime_error("capture-chain mismatch between checkpoint and dataset: " + why);
@@ -270,6 +416,12 @@ int train(Options options) {
 		if (!openEnded && c.sched.tMax != opt.epochs)
 			throw std::runtime_error("a fixed-epoch run can only be resumed with the same --epochs (" +
 			                         std::to_string(c.sched.tMax) + ")");
+		bool spectralSaved = false;
+		for (const auto& s : c.spectral) spectralSaved |= !s.empty();
+		if (spectralSaved != opt.spectralNorm)
+			throw std::runtime_error(spectralSaved ? "the checkpoint is a --spectral-norm run: pass --spectral-norm"
+			                                       : "the checkpoint was trained without --spectral-norm");
+		for (int i = 0; i < nt; i++) run.spectral[i].uv = spectralSaved ? c.spectral.at(i) : std::vector<float>();
 		run.model = c.model;
 		run.adam = c.opt;
 		run.sched = c.sched;
@@ -277,7 +429,7 @@ int train(Options options) {
 		run.sched.t0 = opt.restartPeriod;
 		run.bestEsr = c.bestEsr;
 		run.bestState = c.bestState;
-		run.bestState.resize(NT);
+		run.bestState.resize(nt);
 		run.torch.load(c.torchRng);
 		run.numpy.load(c.numpyRng);
 		startEpoch = c.epoch + 1;
@@ -290,7 +442,7 @@ int train(Options options) {
 		if (was && was->boolean != opt.fixedValWindows)
 			std::fprintf(stderr, "  WARNING: --fixed-val-windows changed; stored best ESRs were measured on different "
 			                     "windows and are kept.\n");
-		std::fprintf(stderr, "  Resumed at epoch %ld, best ESR (full) %.6f\n", c.epoch, run.bestEsr[FULL]);
+		std::fprintf(stderr, "  Resumed at epoch %ld, best ESR (full) %.6f\n", c.epoch, run.bestEsr[full]);
 	}
 
 	run.loss.mse = opt.loss == "mse";
@@ -310,8 +462,11 @@ int train(Options options) {
 		const bool needsHeader = opt.resume.empty() || !(fs::exists(logCsv, ec) && fs::file_size(logCsv, ec) > 0);
 		log.open(logCsv, std::ios::binary | (opt.resume.empty() ? std::ios::trunc : std::ios::app));
 		if (!log) throw std::runtime_error("cannot write " + logCsv);
-		if (needsHeader)
-			log << "epoch,train_loss,val_loss,val_esr_w4,val_esr_w8,lr,elapsed_s,cycle_t_cur,cycle_t_i,eta_max\r\n";
+		if (needsHeader) {
+			log << "epoch,train_loss,val_loss,";
+			for (const auto& w : run.wlabel) log << "val_esr_" << w << ',';
+			log << "lr,elapsed_s,cycle_t_cur,cycle_t_i,eta_max\r\n";
+		}
 	}
 
 	const auto t0 = std::chrono::steady_clock::now();
@@ -322,6 +477,9 @@ int train(Options options) {
 		if (!openEnded && epoch > opt.epochs) break;
 		const auto epochStart = std::chrono::steady_clock::now();
 		const double trainLoss = run.trainEpoch(epoch);
+		if (run.skippedSteps)
+			std::fprintf(stderr, "  [guard] epoch %ld: %ld non-finite-gradient step(s) dropped so far\n", epoch,
+			             run.skippedSteps);
 		const double secPerStep =
 		    std::chrono::duration<double>(std::chrono::steady_clock::now() - epochStart).count() / opt.stepsPerEpoch;
 		const auto [valLoss, esr] = run.validate();
@@ -332,24 +490,31 @@ int train(Options options) {
 			std::fprintf(stderr, "  [restart] early: lr below %g after %ld of %ld cycle epochs\n", opt.restartLrFloor,
 			             early, nominal);
 
-		bool isNew[NT] = {false, false}, anyNew = false;
-		for (int i = 0; i < NT; i++) {
+		if (run.guard.enabled()) run.guardEpoch(epoch, esr);
+
+		std::vector<char> isNew(nt, 0);
+		bool anyNew = false;
+		for (int i = 0; i < nt; i++) {
 			if (!(esr[i] < run.bestEsr[i])) continue;
 			run.bestEsr[i] = esr[i];
-			run.bestState[i] = run.model;
-			isNew[i] = anyNew = true;
+			run.bestState[i] = run.effective();
+			isNew[i] = 1;
+			anyNew = true;
 			if (!opt.checkpointDir.empty()) {
 				Checkpoint c = run.checkpoint(epoch);
 				c.bestState.clear(); // as param_train's best files: model, optimiser, schedule, best values
-				c.bestState.resize(NT);
-				saveCheckpoint(run.inCkptDir(i == FULL ? "best.ckpt" : "best_lite.ckpt"), c);
+				c.bestState.resize(nt);
+				const std::string file = i == full ? "best.ckpt" : "best_" + run.labels[i] + ".ckpt";
+				saveCheckpoint(run.inCkptDir(file), c);
 			}
-			run.writeNam(run.bestState[i], namVariant(opt.output, std::string("best_") + LABEL[i]));
+			run.writeNam(run.bestState[i], namVariant(opt.output, "best_" + run.labels[i]));
 		}
 		if (anyNew) {
 			cycleImproved = true;
 			staleEpochs = 0;
-			if (!opt.checkpointDir.empty() && !run.bestState[0].empty() && !run.bestState[1].empty())
+			const bool every = std::none_of(run.bestState.begin(), run.bestState.end(),
+			                                [](const Weights& w) { return w.empty(); });
+			if (!opt.checkpointDir.empty() && nt > 1 && every)
 				run.writeNam(run.compose(), namVariant(opt.output, "optimal"));
 		} else {
 			staleEpochs++;
@@ -357,14 +522,16 @@ int train(Options options) {
 
 		const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 		const double lrNow = run.sched.lastLr[0];
-		std::fprintf(stderr, "  [%4ld/%s]  train=%.6f  val_loss=%.6f  ESR[w4=%.6f%s  w8=%.6f%s]  lr=%.2e  (%.2fh, %.3f s/step)\n",
-		             epoch, openEnded ? "inf" : std::to_string(opt.epochs).c_str(), trainLoss, valLoss, esr[0],
-		             isNew[0] ? "*" : "", esr[1], isNew[1] ? "*" : "", lrNow, elapsed / 3600,
-		             secPerStep);
+		std::string esrText;
+		for (int i = 0; i < nt; i++)
+			esrText += (i ? "  " : "") + run.wlabel[i] + "=" + format("%.6f", esr[i]) + (isNew[i] ? "*" : "");
+		std::fprintf(stderr, "  [%4ld/%s]  train=%.6f  val_loss=%.6f  ESR[%s]  lr=%.2e  (%.2fh, %.3f s/step)\n", epoch,
+		             openEnded ? "inf" : std::to_string(opt.epochs).c_str(), trainLoss, valLoss, esrText.c_str(), lrNow,
+		             elapsed / 3600, secPerStep);
 		if (log.is_open()) {
-			log << epoch << ',' << format("%.8f", trainLoss) << ',' << format("%.8f", valLoss) << ','
-			    << format("%.8f", esr[0]) << ',' << format("%.8f", esr[1]) << ',' << format("%.2e", lrNow) << ','
-			    << format("%.1f", elapsed) << ',';
+			log << epoch << ',' << format("%.8f", trainLoss) << ',' << format("%.8f", valLoss) << ',';
+			for (double e : esr) log << format("%.8f", e) << ',';
+			log << format("%.2e", lrNow) << ',' << format("%.1f", elapsed) << ',';
 			if (openEnded) log << run.sched.tCur << ',' << run.sched.tI << ',';
 			else log << ",,";
 			log << format("%.3e", run.adam.initialLr[0]) << "\r\n";
@@ -409,20 +576,66 @@ int train(Options options) {
 	const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 	std::fprintf(stderr, "\nTraining finished (%.0fs, %.1fs/epoch, %ld epochs)\n", elapsed,
 	             elapsed / std::max(1L, completed), completed);
-	std::fprintf(stderr, "Best validation ESR by tier: w4 %.6f, w8 %.6f\n", run.bestEsr[0], run.bestEsr[1]);
+	std::string bests;
+	for (int i = 0; i < nt; i++)
+		if (!run.bestState[i].empty())
+			bests += (bests.empty() ? "" : ", ") + run.wlabel[i] + " " + format("%.6f", run.bestEsr[i]);
+	std::fprintf(stderr, "Best validation ESR by tier: %s\n", bests.c_str());
 
-	if (!run.bestState[0].empty())
-		run.writeNam(run.bestState[0], namVariant(opt.output, "best_lite"));
-	if (!run.bestState[FULL].empty()) {
-		// each tier's own best-epoch weights
-		Weights w = run.bestState[FULL];
-		if (!run.bestState[0].empty()) w[0] = run.bestState[0][0];
-		run.model = w;
+	for (int i = 0; i < full; i++)
+		if (!run.bestState[i].empty()) run.writeNam(run.bestState[i], namVariant(opt.output, "best_" + run.labels[i]));
+	// the final model: each tier's own best-epoch weights
+	Weights final = run.effective();
+	if (!run.bestState[full].empty()) {
+		final = run.bestState[full];
+		for (int i = 0; i < full; i++)
+			if (!run.bestState[i].empty()) final[i] = run.bestState[i][i];
 		std::fprintf(stderr, "  Composed best-of-every-tier container\n");
 	}
+
+	if (!opt.skipParamSensitivity) {
+		std::fprintf(stderr, "\nParameter sensitivity check ...\n");
+		const std::vector<float> clip(ds.input.begin(), ds.input.begin() + std::min<size_t>(ds.input.size(), 48000));
+		for (int i = 0; i < nt; i++) {
+			const auto s = paramSensitivity(*run.engine, i, final[i], clip);
+			for (size_t p = 0; p < s.size(); p++) {
+				std::fprintf(stderr, "  [%s] %s: max_diff = %.6f\n", run.wlabel[i].c_str(), ds.paramNames[p].c_str(), s[p]);
+				if (s[p] < 1e-6)
+					std::fprintf(stderr, "WARNING:   [%s] %s: output doesn't change with this param (max_diff=%.2e) -- model "
+					                     "may be ignoring knobs\n", run.wlabel[i].c_str(), ds.paramNames[p].c_str(), s[p]);
+			}
+		}
+	}
+	if (!opt.skipPerComboEsr) {
+		std::fprintf(stderr, "\nPer-combination ESR check ...\n");
+		std::vector<std::vector<double>> knobs;
+		for (long c = 0; c < ds.numCombos(); c++) knobs.push_back(ds.knobValues(c));
+		for (int i = 0; i < nt; i++) {
+			const auto esr = perComboEsr(*run.engine, i, final[i], ds);
+			std::fprintf(stderr, "\n%s\n", perComboSummary(ds.paramNames, knobs, esr, run.wlabel[i]).c_str());
+			if (!opt.checkpointDir.empty()) {
+				const std::string path = run.inCkptDir("per_combo_esr_" + run.wlabel[i] + ".csv");
+				writeFileAtomic(path, perComboCsv(ds.paramNames, knobs, esr));
+				std::fprintf(stderr, "  Wrote %s\n", path.c_str());
+			}
+		}
+	}
+
 	std::fprintf(stderr, "\nExporting to %s ...\n", opt.output.c_str());
-	run.writeNam(run.model, opt.output);
-	std::fprintf(stderr, "Done. Model saved to %s\n", opt.output.c_str());
+	run.writeNam(final, opt.output);
+	std::fprintf(stderr, "  Architecture: SlimmableContainer\n");
+	for (int i = 0; i < nt; i++) {
+		const double v = std::nearbyint(static_cast<double>(i + 1) / nt * 1e6) / 1e6;
+		std::fprintf(stderr, "    max_value=%s  %dch  %zu weights\n", pythonFloat(v).c_str(), run.layouts[i].C,
+		             run.layouts[i].total);
+	}
+	std::fprintf(stderr, "  Verifying round-trip ...\n");
+	const NamModel back = readNam(opt.output);
+	for (int i = 0; i < nt; i++) {
+		const double d = outputDifference(*run.engine, i, final[i], back.weights.at(i));
+		std::fprintf(stderr, "    [%s] round-trip %s max_diff=%.2e\n", run.wlabel[i].c_str(), d <= 1e-6 ? "OK" : "WARN", d);
+	}
+	std::fprintf(stderr, "\nDone. Model saved to %s\n", opt.output.c_str());
 	return 0;
 }
 

@@ -49,6 +49,8 @@ public:
 
 private:
 	std::mt19937 mt_;
+	bool hasSpare_ = false; // torch's cached double normal sample (only drawn during model construction here)
+	double spare_ = 0;
 	double uniformDouble();
 };
 

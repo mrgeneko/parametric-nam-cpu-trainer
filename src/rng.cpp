@@ -36,20 +36,18 @@ void TorchRng::normal(float* p, size_t n, double mean, double std) {
 		}
 		return;
 	}
-	// small tensors: scalar Box-Muller on doubles, second sample cached within the call
-	bool cached = false;
-	double rho = 0, theta = 0;
+	// small tensors: scalar Box-Muller on doubles; the second sample stays in the generator for the next call
 	for (size_t i = 0; i < n; i++) {
 		double z;
-		if (cached) {
-			z = rho * std::sin(theta);
+		if (hasSpare_) {
+			z = spare_;
 		} else {
 			const double u1 = uniformDouble(), u2 = uniformDouble();
-			theta = TWO_PI * u1;
-			rho = std::sqrt(-2.0 * std::log1p(-u2));
-			z = rho * std::cos(theta);
+			const double rho = std::sqrt(-2.0 * std::log1p(-u2));
+			z = rho * std::cos(TWO_PI * u1);
+			spare_ = rho * std::sin(TWO_PI * u1);
 		}
-		cached = !cached;
+		hasSpare_ = !hasSpare_;
 		p[i] = static_cast<float>(z * std + mean);
 	}
 }

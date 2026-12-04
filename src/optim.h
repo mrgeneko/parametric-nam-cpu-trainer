@@ -16,10 +16,12 @@ struct AdamW {
 	void init(const std::vector<Layout>& tiers);
 	// weights without a gradient (the last layer's l1x1) are left untouched: no update, no decay
 	void step(std::vector<std::vector<float>>& w, const std::vector<std::vector<float>>& g,
-	          const std::vector<Layout>& tiers);
+	          const std::vector<Layout>& tiers, const std::vector<char>& frozen = {});
 };
 
-// joint clip over every tier; returns the norm before clipping
-double clipGradNorm(std::vector<std::vector<float>>& grad, const std::vector<Layout>& tiers, double maxNorm);
+// joint clip over every tier that is not frozen, or each tier on its own; returns the norm(s) before clipping.
+// maxNorm may be infinite (norms only).
+std::vector<double> clipGradNorm(std::vector<std::vector<float>>& grad, const std::vector<Layout>& tiers, double maxNorm,
+                                 bool perTier = false, const std::vector<char>& frozen = {});
 
 } // namespace pnam

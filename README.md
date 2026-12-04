@@ -4,7 +4,8 @@ A standalone C++ command-line trainer for the parametric NAM model (A2 + FiLM kn
 parametric-nam's `param_train.py` trains with PyTorch. It runs on the CPU and needs neither Python nor PyTorch.
 
 It reads the same dataset folder (`sweep.wav`, `outputs.npy`, `params.csv`, `config.json`) and writes the same
-`.param.nam` files (both widths, 4 and 8, in one SlimmableContainer) and the same `metrics.csv`.
+`.param.nam` files (every width of `--widths`, default 4 and 8, in one SlimmableContainer), the same `metrics.csv`
+and the same end-of-run reports.
 
 Status: early. See "Not implemented" and "Differences" below.
 
@@ -40,27 +41,48 @@ efficiency cores, so try a few. The epoch line on the console ends with the trai
 
 Written during training: `model.best_full.param.nam`, `model.best_lite.param.nam`, `model.optimal.param.nam`; at the
 end `model.param.nam` (each width's best-epoch weights). In the checkpoint directory: `metrics.csv`, `latest.ckpt`,
-`best.ckpt`, `best_lite.ckpt`, `cycle_<epoch>.ckpt`. Resume with the same options plus `--resume ck/latest.ckpt`.
+`best.ckpt`, `best_lite.ckpt`, `cycle_<epoch>.ckpt`. With more than two widths there are also `best_w<N>` files for the
+middle ones. Resume with the same options plus `--resume ck/latest.ckpt`.
 
-`build/pnam-render model.param.nam in.wav out.wav [--tier 4|8] [--params 0.5,0.7]` runs an exported file.
+After training it prints, as param_train does, the parameter sensitivity of every width, the per-combination ESR
+(summary on the console, `per_combo_esr_w<N>.csv` in the checkpoint directory) and an export round-trip check.
+`--skip-param-sensitivity` and `--skip-per-combo-esr` turn the first two off.
+
+`build/pnam-render model.param.nam in.wav out.wav [--tier N] [--params 0.5,0.7]` runs an exported file; `N` is the
+channel width.
+
+### Optional features
+
+As in param_train.py: `--widths` (any list of widths from 1 to 32), `--cond-hidden`, `--spectral-norm`,
+`--knob-boost`, `--per-tier-clip`, `--skip-nonfinite-grad`, the `--rollback-*` options with `--max-rollbacks`,
+`--init-from` (a `.ckpt` of this program) and `--freeze-tiers`.
+
+- Widths of 4, 8, 16 and 32 have kernels of their own width. Any other width runs in the next larger one with the
+  extra channels held at zero, so it costs about as much as that width. 4 and 8 are unaffected.
+- `--cond-hidden` files are parametric `schema_version` 3 (`film+cond`). parametric-nam's Python loaders read them;
+  the C++ players of the NeuralAmpModelerCore fork accept schema_version 1 only and refuse such a file.
+- Other widths and `--spectral-norm` runs write ordinary schema_version 1 files.
+- The divergence guard's snapshot and counters are not stored in checkpoints (nor are they in param_train).
 
 Quick end-to-end check on a tiny synthetic dataset (a few seconds):
 
     ctest --test-dir build -R end_to_end --output-on-failure
 
-`tools/check_export.py` (developer tool) loads an exported file with parametric-nam's own loader and compares its
-output with `pnam-render`.
+`tools/check_export.py` (developer tool) loads an exported 4/8 file with parametric-nam's own loader and compares
+its output with `pnam-render`.
 
-Memory: each thread holds working buffers for both widths; a run with 10 threads, batch 64 and
+Memory: each thread holds working buffers for every width; a run with 10 threads, batch 64 and
 `--crop-len 48000` peaked at about 2.4 GB.
 
 ## How it is checked
 
 `tests/fixtures` holds values computed by PyTorch from param_train.py; `tools/make_reference.py` regenerates them
 (developer tool, needs Python, PyTorch and a parametric-nam checkout). Test groups: model output, loss and gradients
-(against float64 PyTorch), initial weights, random streams and train/val split, clipping + AdamW, learning-rate
-schedules, the crops drawn in whole param_train runs, the exported fields, `metrics.csv` of whole runs, resume
-(bit-identical), option refusal, end to end.
+(against float64 PyTorch), initial weights, other widths, the knob encoder and spectral norm (init, output,
+gradients, exported fields), the end-of-run reports, random streams and train/val split, clipping + AdamW,
+learning-rate schedules, the crops drawn in whole param_train runs, the exported fields, `metrics.csv` of whole runs
+(with and without the optional features, including the guard's messages), resume (bit-identical), option refusal,
+end to end.
 
 With the same seed and options, this trainer starts from the same weights and draws the same crops and validation
 windows as `param_train.py --device cpu`. In one 15-step run on a real dataset (batch 64, crop 48000) the
@@ -71,28 +93,16 @@ over many steps; equal final quality can only be judged from full runs.
 
 Passing any of these options is an error:
 
-- `--spectral-norm`
 - `--lora-rank`
-- `--cond-hidden` (knob encoder)
 - `--gamma-bound`, `--beta-bound` (FiLM bounds)
 - `--output-limit`
-- `--knob-boost`
-- `--per-tier-clip`
-- `--skip-nonfinite-grad`
-- `--rollback-factor`, `--rollback-lr-scale`, `--rollback-every`, `--rollback-patience`, `--rollback-lr-recover`,
-  `--max-rollbacks`
-- `--init-from`, `--freeze-tiers`
-- `--widths` other than `4,8` (including single-width and extra middle tiers)
 - `--device` other than `cpu`/`auto`; `--amp` other than `off`
+- widths above 32
 
 Also missing (no option involved):
 
-- the end-of-run **parameter sensitivity** and **per-combination ESR** reports, which param_train runs by default
-  (`--skip-param-sensitivity` and `--skip-per-combo-esr` are accepted and change nothing);
-- the end-of-run export round-trip printout and the GPU hang watchdog;
+- the GPU hang watchdog;
 - datasets without knobs; `outputs.npy` types other than float32; WAV encodings other than PCM 16/24/32 and float.
-
-Only schema_version 1 files are written (and read by `pnam-render`).
 
 ## Differences from param_train.py
 
@@ -100,6 +110,7 @@ Only schema_version 1 files are written (and read by `pnam-render`).
 - Resume continues exactly: the random-generator and schedule state are saved. param_train reseeds on resume.
 - A fixed-`--epochs` run can only be resumed with the same `--epochs`, and a resume cannot switch between
   fixed and open-ended.
+- `--resume` of a spectral-norm run needs `--spectral-norm`, and the reverse is refused too.
 - `--device auto` means CPU here (param_train refuses to fall back to the CPU).
 - The duplicate-output warning checks up to 20 evenly spaced rows, not a random 20.
 - `.input_level_file` input levels are read with a simple tag scan, not an XML parser.

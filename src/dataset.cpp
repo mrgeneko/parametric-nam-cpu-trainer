@@ -79,7 +79,7 @@ Dataset::Dataset(const std::string& dir, long cropLen, double holdoutFrac, bool 
 	std::vector<size_t> cols;
 	for (const auto& n : paramNames) cols.push_back(column(n));
 	// successful rows, ordered by idx; outputs.npy is compacted, so row i belongs to the i-th of these
-	std::vector<std::pair<long, std::vector<float>>> rows;
+	std::vector<std::pair<long, std::vector<double>>> rows;
 	for (size_t r = 1; r < csv.size(); r++) {
 		const auto& f = csv[r];
 		auto get = [&](size_t c) -> const std::string& {
@@ -87,15 +87,16 @@ Dataset::Dataset(const std::string& dir, long cropLen, double holdoutFrac, bool 
 			return f[c];
 		};
 		if (std::stol(get(cOk)) != 1) continue;
-		std::vector<float> k;
-		for (size_t c : cols) k.push_back(static_cast<float>(std::stod(get(c))));
+		std::vector<double> k;
+		for (size_t c : cols) k.push_back(std::stod(get(c)));
 		rows.emplace_back(std::stol(get(cIdx)), k);
 	}
 	std::stable_sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
 	if (rows.empty()) throw std::runtime_error("params.csv: no successful rows");
 	if (rows.size() > outRows_)
 		throw std::runtime_error("outputs.npy has fewer rows than params.csv has successful rows");
-	for (const auto& r : rows) knobs_.insert(knobs_.end(), r.second.begin(), r.second.end());
+	for (const auto& r : rows) values_.insert(values_.end(), r.second.begin(), r.second.end());
+	for (double v : values_) knobs_.push_back(static_cast<float>(v));
 
 	buildHoldout(holdoutFrac);
 

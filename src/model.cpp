@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <string>
 
-#include "kern.h"
+#include "kernp.h"
 
 namespace pnam {
 
@@ -92,9 +92,7 @@ constexpr float SLOPE = 0.01f;
 // C is the kernel width. With PADDED the model has fewer channels (lo.C): the extra ones get zero weights and stay
 // zero, which computes exactly the narrower model.
 template <int C, bool PADDED> class TierImpl final : public Tier {
-	using KN = Kern<C>;
-	using V = typename KN::V;
-	static constexpr int VW = KN::VW, R = KN::R, S = KN::S;
+	using KN = KernP<C>;
 	static constexpr int HK = HEAD_KERNEL;
 	static constexpr int pad(int i) { return (KERNEL[i] - 1) * DILATION[i]; }
 
@@ -105,7 +103,8 @@ template <int C, bool PADDED> class TierImpl final : public Tier {
 	};
 
 public:
-	TierImpl(const Layout& layout, size_t len) : lo(layout), T(static_cast<long>(len)) {
+	TierImpl(const Layout& layout, size_t len)
+	    : lo(layout), T(static_cast<long>(len)), CHs(std::min(CHUNK, static_cast<long>(len))), Sk(HK - 1 + static_cast<long>(len)) {
 		for (int i = 0; i < NL; i++) {
 			Layer& L = L_[i];
 			const int K = KERNEL[i];
@@ -117,7 +116,7 @@ public:
 			L.gl1 = L.l1f;
 			L.x.assign((pad(i) + T) * C, 0);
 			L.hpre.assign(T * C, 0);
-			L.dh.assign((std::min(CHUNK, T) + pad(i)) * C, 0);
+			L.dh.assign((CHs + pad(i)) * C, 0);
 		}
 		hw.assign(HK * C, 0);
 		ghw = hw;
@@ -127,7 +126,7 @@ public:
 		dy = in;
 		skip.assign((HK - 1 + T) * C, 0);
 		dskip = skip;
-		dx.assign(std::min(CHUNK, T) * C, 0);
+		dx.assign(CHs * C, 0);
 		da = dx;
 		tmp = dx;
 		abuf = dx;
@@ -161,7 +160,9 @@ public:
 private:
 	Layer L_[NL];
 	Layout lo;
-	long T;
+	long T, CHs, Sk; // length, chunk plane stride, skip plane stride
+	long Tx(int i) const { return pad(i) + T; }
+	long DHs(int i) const { return CHs + pad(i); }
 	const float* W = nullptr;
 	// the model's channel count
 	int channels() const {
@@ -198,7 +199,7 @@ private:
 			}
 		}
 		for (int k = 0; k < HK; k++)
-			for (int j = 0; j < c; j++) hw[k * C + j] = w[lo.head + j * HK + k];
+			for (int j = 0; j < c; j++) hw[j * HK + k] = w[lo.head + j * HK + k];
 		hbias = w[lo.head + HK * c];
 		headScale = w[lo.total - 1];
 	}
@@ -268,135 +269,115 @@ private:
 		}
 	}
 
-	static void filmAct(const float* gm, const float* bt, const float* mix, const float* __restrict in,
-	                    float* __restrict hpre, float* __restrict a, float* __restrict sk, long n) {
-		V g[R], b[R], m[R];
-		KN::col(g, gm);
-		KN::col(b, bt);
-		KN::col(m, mix);
-		const V slope = KN::set1(SLOPE);
-		long t = 0;
-		for (; t + S <= n; t += S) {
-			const V x = KN::scal(in + t);
-			for (int r = 0; r < R; r++) {
-				const long k = t * C + r * VW;
-				const V h = KN::load(hpre + k) + m[r] * x;
-				KN::store(hpre + k, h);
-				V v = h * g[r] + b[r];
-				v = v < V{} ? v * slope : v;
-				KN::store(a + k, v);
-				KN::store(sk + k, KN::load(sk + k) + v);
-			}
-		}
-		for (; t < n; t++)
-			for (int c = 0; c < C; c++) {
-				const long k = t * C + c;
-				const float h = hpre[k] + mix[c] * in[t];
-				hpre[k] = h;
-				float v = h * gm[c] + bt[c];
+	// all per-channel passes run over planes: p[c * stride + t]
+	void filmAct(const float* gm, const float* bt, const float* mix, const float* in_, float* hpre, float* a,
+	             float* sk, long n) const {
+		for (int c = 0; c < C; c++) {
+			const float g = gm[c], b = bt[c], m = mix[c];
+			float* __restrict hp = hpre + c * T;
+			float* __restrict ap = a + c * CHs;
+			float* __restrict sp = sk + c * Sk;
+			const float* __restrict ip = in_;
+			for (long t = 0; t < n; t++) {
+				const float h = hp[t] + m * ip[t];
+				hp[t] = h;
+				float v = h * g + b;
 				v = v < 0.f ? SLOPE * v : v;
-				a[k] = v;
-				sk[k] += v;
-			}
-	}
-
-	static void filmBack(const float* gm, const float* __restrict da, const float* __restrict a,
-	                     const float* __restrict hpre, const float* __restrict in, float* __restrict dh, float* dg,
-	                     float* db, float* gmix, float* gbias, long n) {
-		V g[R];
-		KN::col(g, gm);
-		V sg[R] = {}, sb[R] = {}, sm[R] = {}, so[R] = {};
-		const V slope = KN::set1(SLOPE), one = KN::set1(1.f);
-		long t = 0;
-		for (; t + S <= n; t += S) {
-			const V x = KN::scal(in + t);
-			for (int r = 0; r < R; r++) {
-				const long k = t * C + r * VW;
-				const V v = KN::load(da + k) * (KN::load(a + k) < V{} ? slope : one);
-				sg[r] += v * KN::load(hpre + k);
-				sb[r] += v;
-				const V d = v * g[r];
-				KN::store(dh + k, d);
-				sm[r] += d * x;
-				so[r] += d;
+				ap[t] = v;
+				sp[t] += v;
 			}
 		}
-		KN::addSum(dg, sg);
-		KN::addSum(db, sb);
-		KN::addSum(gmix, sm);
-		KN::addSum(gbias, so);
-		for (; t < n; t++)
-			for (int c = 0; c < C; c++) {
-				const long k = t * C + c;
-				const float v = a[k] < 0.f ? SLOPE * da[k] : da[k];
-				dg[c] += v * hpre[k];
-				db[c] += v;
-				const float d = v * gm[c];
-				dh[k] = d;
-				gmix[c] += d * in[t];
-				gbias[c] += d;
-			}
 	}
 
-	static void reAct(const float* gm, const float* bt, const float* __restrict hpre, float* __restrict a, long n) {
-		V g[R], b[R];
-		KN::col(g, gm);
-		KN::col(b, bt);
-		const V slope = KN::set1(SLOPE);
-		long t = 0;
-		for (; t + S <= n; t += S)
-			for (int r = 0; r < R; r++) {
-				V v = KN::load(hpre + t * C + r * VW) * g[r] + b[r];
-				v = v < V{} ? v * slope : v;
-				KN::store(a + t * C + r * VW, v);
+	// da is [C][das]; dh is [C][DHs]
+	void filmBack(const float* gm, const float* da_, long das, const float* a, const float* hpre, const float* in_,
+	              float* dh, long dhs, float* dg, float* db, float* gmix, float* gbias, long n) const {
+		for (int c = 0; c < C; c++) {
+			const float g = gm[c];
+			const float* __restrict dp = da_ + c * das;
+			const float* __restrict ap = a + c * CHs;
+			const float* __restrict hp = hpre + c * T;
+			const float* __restrict ip = in_;
+			float* __restrict o = dh + c * dhs;
+			float sg = 0, sb = 0, sm = 0;
+			for (long t = 0; t < n; t++) {
+				const float v = ap[t] < 0.f ? SLOPE * dp[t] : dp[t];
+				sg += v * hp[t];
+				sb += v;
+				const float d = v * g;
+				o[t] = d;
+				sm += d * ip[t];
 			}
-		for (; t < n; t++)
-			for (int c = 0; c < C; c++) {
-				float v = hpre[t * C + c] * gm[c] + bt[c];
-				a[t * C + c] = v < 0.f ? SLOPE * v : v;
+			dg[c] += sg;
+			db[c] += sb;
+			gmix[c] += sm;
+			gbias[c] += sb * g;
+		}
+	}
+
+	void reAct(const float* gm, const float* bt, const float* hpre, float* a, long n) const {
+		for (int c = 0; c < C; c++) {
+			const float g = gm[c], b = bt[c];
+			const float* __restrict hp = hpre + c * T;
+			float* __restrict ap = a + c * CHs;
+			for (long t = 0; t < n; t++) {
+				const float v = hp[t] * g + b;
+				ap[t] = v < 0.f ? SLOPE * v : v;
 			}
+		}
 	}
 
 	template <int I> void fwdLayer(long c0, long n) {
 		Layer& L = L_[I];
-		float* h = L.hpre.data() + c0 * C;
-		KN::template conv<KERNEL[I]>(h, L.x.data() + c0 * C, DILATION[I], L.wf.data(), L.bias, 0, n);
-		filmAct(L.gamma, L.beta, L.mix, in.data() + c0, h, abuf.data(), skip.data() + (HK - 1 + c0) * C, n);
+		float* h = L.hpre.data() + c0;
+		KN::template conv<KERNEL[I]>(h, T, L.x.data() + c0, Tx(I), DILATION[I], L.wf.data(), L.bias, nullptr, 0, n);
+		filmAct(L.gamma, L.beta, L.mix, in.data() + c0, h, abuf.data(), skip.data() + (HK - 1 + c0), n);
 		if constexpr (I != NL - 1) {
 			Layer& next = L_[I + 1];
-			float* nx = next.x.data() + (pad(I + 1) + c0) * C;
+			float* nx = next.x.data() + pad(I + 1) + c0;
 			float* t = tmp.data();
-			KN::template conv<1>(t, abuf.data(), 0, L.l1f.data(), L.l1b, 0, n);
-			const float* xi = L.x.data() + (pad(I) + c0) * C;
-			for (long k = 0; k < n * C; k++) nx[k] = xi[k] + t[k];
+			KN::template conv<1>(t, CHs, abuf.data(), CHs, 0, L.l1f.data(), L.l1b, nullptr, 0, n);
+			const float* xi = L.x.data() + pad(I) + c0;
+			for (int c = 0; c < C; c++) {
+				float* __restrict o = nx + c * Tx(I + 1);
+				const float* __restrict a = xi + c * Tx(I);
+				const float* __restrict b = t + c * CHs;
+				for (long k = 0; k < n; k++) o[k] = a[k] + b[k];
+			}
 		}
 	}
 
 	template <int I> void bwdLayer(long c0, long n) {
 		Layer& L = L_[I];
-		reAct(L.gamma, L.beta, L.hpre.data() + c0 * C, abuf.data(), n);
-		const float* ds = dskip.data() + (HK - 1 + c0) * C;
+		reAct(L.gamma, L.beta, L.hpre.data() + c0, abuf.data(), n);
+		const float* ds = dskip.data() + HK - 1 + c0;
 		const float* dap = ds;
+		long das = Sk;
 		if constexpr (I != NL - 1) {
-			KN::template conv<1>(da.data(), dx.data(), 0, L.l1t.data(), ds, 1, n);
-			KN::template corr<1>(L.gl1.data(), dx.data(), abuf.data(), 0, n);
-			V acc[R] = {};
-			long t = 0;
-			for (; t + S <= n; t += S)
-				for (int r = 0; r < R; r++) acc[r] += KN::load(dx.data() + t * C + r * VW);
-			KN::addSum(L.gl1b, acc);
-			for (; t < n; t++)
-				for (int c = 0; c < C; c++) L.gl1b[c] += dx[t * C + c];
+			KN::template conv<1>(da.data(), CHs, dx.data(), CHs, 0, L.l1t.data(), nullptr, ds, Sk, n);
+			KN::template corr<1>(L.gl1.data(), dx.data(), CHs, abuf.data(), CHs, 0, n);
+			for (int c = 0; c < C; c++) {
+				const float* __restrict p = dx.data() + c * CHs;
+				float s = 0;
+				for (long t = 0; t < n; t++) s += p[t];
+				L.gl1b[c] += s;
+			}
 			dap = da.data();
+			das = CHs;
 		}
-		// dh[0] corresponds to sample c0: slide the lookahead of the later chunk up
+		// dh[.][0] corresponds to sample c0: slide the lookahead of the later chunk up
 		float* dh = L.dh.data();
-		if (c0 + n < T) std::memmove(dh + n * C, dh, static_cast<size_t>(pad(I)) * C * sizeof(float));
-		else std::fill(L.dh.begin(), L.dh.end(), 0.f);
-		filmBack(L.gamma, dap, abuf.data(), L.hpre.data() + c0 * C, in.data() + c0, dh, L.dg, L.db, L.gmix,
+		const long dhs = DHs(I);
+		if (c0 + n < T) {
+			for (int c = 0; c < C; c++)
+				std::memmove(dh + c * dhs + n, dh + c * dhs, static_cast<size_t>(pad(I)) * sizeof(float));
+		} else {
+			std::fill(L.dh.begin(), L.dh.end(), 0.f);
+		}
+		filmBack(L.gamma, dap, das, abuf.data(), L.hpre.data() + c0, in.data() + c0, dh, dhs, L.dg, L.db, L.gmix,
 		         L.gbias, n);
-		KN::template corr<KERNEL[I]>(L.gwf.data(), dh, L.x.data() + c0 * C, DILATION[I], n);
-		KN::template conv<KERNEL[I]>(dx.data(), dh, DILATION[I], L.wt.data(), dx.data(), 1, n);
+		KN::template corr<KERNEL[I]>(L.gwf.data(), dh, dhs, L.x.data() + c0, Tx(I), DILATION[I], n);
+		KN::template conv<KERNEL[I]>(dx.data(), CHs, dh, dhs, DILATION[I], L.wt.data(), nullptr, dx.data(), CHs, n);
 	}
 
 	template <size_t... I> void fwdAll(long c0, long n, std::index_sequence<I...>) { (fwdLayer<I>(c0, n), ...); }
@@ -406,23 +387,27 @@ private:
 		control(knobs);
 		std::copy(audio, audio + T, in.data());
 		std::fill(skip.begin(), skip.end(), 0.f);
-		const long CH = std::min(CHUNK, T);
-		float* x0 = L_[0].x.data() + pad(0) * C;
+		const long CH = CHs;
 		for (long c0 = 0; c0 < T; c0 += CH) {
 			const long n = std::min(CH, T - c0);
-			for (long t = c0; t < c0 + n; t++)
-				for (int c = 0; c < C; c++) x0[t * C + c] = rech[c] * in[t];
+			for (int c = 0; c < C; c++) {
+				float* __restrict x0 = L_[0].x.data() + c * Tx(0) + pad(0) + c0;
+				const float r = rech[c];
+				for (long t = 0; t < n; t++) x0[t] = r * in[c0 + t];
+			}
 			fwdAll(c0, n, std::make_index_sequence<NL>{});
 		}
-		for (long t = 0; t < T; t++) {
-			float acc[C] = {0};
-			const float* sk = skip.data() + t * C;
-			for (int k = 0; k < HK; k++)
-				for (int c = 0; c < C; c++) acc[c] += hw[k * C + c] * sk[k * C + c];
-			float p = hbias;
-			for (int c = 0; c < C; c++) p += acc[c];
-			yRaw[t] = p;
-			yOut[t] = p * headScale;
+		for (long tb = 0; tb < T; tb += CHUNK) {
+			const long nb = std::min(CHUNK, T - tb);
+			float* __restrict y = yRaw.data() + tb;
+			for (long t = 0; t < nb; t++) y[t] = hbias;
+			for (int c = 0; c < C; c++)
+				for (int k = 0; k < HK; k++) {
+					const float w = hw[c * HK + k];
+					const float* __restrict sk = skip.data() + c * Sk + tb + k;
+					for (long t = 0; t < nb; t++) y[t] += w * sk[t];
+				}
+			for (long t = 0; t < nb; t++) yOut[tb + t] = y[t] * headScale;
 		}
 	}
 
@@ -434,29 +419,34 @@ private:
 		std::fill(dskip.begin(), dskip.end(), 0.f);
 		for (long c0 = 0; c0 < T; c0 += CHUNK) {
 			const long n = std::min(CHUNK, T - c0);
-			float gw[HK * C] = {0}, gb = 0;
-			for (long t = c0; t < c0 + n; t++) {
-				const float d = dy[t];
-				gb += d;
-				float* ds = dskip.data() + t * C;
-				const float* sk = skip.data() + t * C;
-				for (int k = 0; k < HK * C; k++) {
-					ds[k] += hw[k] * d;
-					gw[k] += sk[k] * d;
+			const float* __restrict d = dy.data() + c0;
+			float gb = 0;
+			for (long t = 0; t < n; t++) gb += d[t];
+			for (int c = 0; c < C; c++)
+				for (int k = 0; k < HK; k++) {
+					const float w = hw[c * HK + k];
+					float* __restrict ds = dskip.data() + c * Sk + c0 + k;
+					const float* __restrict sk = skip.data() + c * Sk + c0 + k;
+					float g = 0;
+					for (long t = 0; t < n; t++) {
+						ds[t] += w * d[t];
+						g += sk[t] * d[t];
+					}
+					ghw[c * HK + k] += g;
 				}
-			}
-			for (int k = 0; k < HK * C; k++) ghw[k] += gw[k];
 			ghbias += gb;
 		}
-		const long CH = std::min(CHUNK, T);
+		const long CH = CHs;
 		for (long c0 = (T - 1) / CH * CH; c0 >= 0; c0 -= CH) {
 			const long n = std::min(CH, T - c0);
-			std::fill(dx.begin(), dx.begin() + n * C, 0.f);
+			std::fill(dx.begin(), dx.end(), 0.f);
 			bwdAll(c0, n, std::make_index_sequence<NL>{});
-			float s[C] = {0};
-			for (long t = 0; t < n; t++)
-				for (int c = 0; c < C; c++) s[c] += dx[t * C + c] * in[c0 + t];
-			for (int c = 0; c < C; c++) grech[c] += s[c];
+			for (int c = 0; c < C; c++) {
+				const float* __restrict p = dx.data() + c * CHs;
+				float s = 0;
+				for (long t = 0; t < n; t++) s += p[t] * in[c0 + t];
+				grech[c] += s;
+			}
 		}
 		addGrad(grad);
 	}
@@ -491,7 +481,7 @@ private:
 			}
 		}
 		for (int k = 0; k < HK; k++)
-			for (int j = 0; j < c; j++) out[lo.head + j * HK + k] += ghw[k * C + j];
+			for (int j = 0; j < c; j++) out[lo.head + j * HK + k] += ghw[j * HK + k];
 		out[lo.head + HK * c] += ghbias;
 		if (lo.H) encoderGrad(out);
 	}

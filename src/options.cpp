@@ -29,7 +29,7 @@ double toDouble(const std::string& name, const std::string& v) {
 }
 
 // options of param_train.py that this trainer does not implement
-const std::set<std::string> UNSUPPORTED = {"--lora-rank", "--gamma-bound", "--beta-bound", "--output-limit"};
+const std::set<std::string> UNSUPPORTED = {"--lora-rank", "--output-limit"};
 
 std::vector<std::string> split(const std::string& v) { // comma list, blanks trimmed, empty entries dropped
 	std::vector<std::string> out;
@@ -121,6 +121,9 @@ Options parseOptions(const std::vector<std::string>& args) {
 	lng("--rollback-lr-recover", o.rollbackLrRecover);
 	lng("--max-rollbacks", o.maxRollbacks);
 	lng("--cond-hidden", o.condHidden);
+	dbl("--gamma-bound", o.gammaBound);
+	dbl("--beta-bound", o.betaBound);
+	dbl("--act-bound", o.actBound);
 	str("--init-from", o.initFrom);
 	valued["--freeze-tiers"] = [&o](const std::string& v) { o.freezeTiers = split(v); };
 	valued["--knob-boost"] = [&o](const std::string& v) {
@@ -201,6 +204,9 @@ Options parseOptions(const std::vector<std::string>& args) {
 	require(o.seed >= 0 && o.seed <= 0xffffffffL, "--seed must be in [0, 2^32)");
 	require(o.threads >= 0, "--threads must be >= 0");
 	require(o.condHidden >= 0 && o.condHidden <= 1024, "--cond-hidden must be 0..1024");
+	// gamma < 0 is param_train.py's positive-only form; a bound of 0 is off. Beta and the activation bound are
+	// off at 0, and param_train.py ignores a negative value of them silently, which would hide a typo here.
+	require(o.betaBound >= 0 && o.actBound >= 0, "--beta-bound and --act-bound must be >= 0 (0 = off)");
 	require(o.initFrom.empty() || o.resume.empty(),
 	        "--init-from and --resume are mutually exclusive: one starts a new run from old weights, the other continues one");
 	const auto labels = o.tierLabels();
@@ -239,7 +245,7 @@ Json Options::toJson() const {
 	std::string boost;
 	for (const auto& k : knobBoost) boost += (boost.empty() ? "" : ",") + k.first + "=" + std::to_string(k.second);
 	j.set("seed", seed).set("clip_norm", clipNorm).set("widths", w);
-	j.set("cond_hidden", condHidden).set("per_tier_clip", perTierClip).set("skip_nonfinite_grad", skipNonfiniteGrad).set("spectral_norm", spectralNorm);
+	j.set("gamma_bound", gammaBound).set("beta_bound", betaBound).set("act_bound", actBound).set("cond_hidden", condHidden).set("per_tier_clip", perTierClip).set("skip_nonfinite_grad", skipNonfiniteGrad).set("spectral_norm", spectralNorm);
 	j.set("rollback_factor", rollbackFactor).set("rollback_lr_scale", rollbackLrScale).set("rollback_every", rollbackEvery);
 	j.set("rollback_patience", rollbackPatience).set("rollback_lr_recover", rollbackLrRecover);
 	j.set("max_rollbacks", maxRollbacks).set("knob_boost", boost).set("init_from", initFrom).set("freeze_tiers", f);
@@ -260,6 +266,7 @@ std::string usageText() {
 	       "  --[no-]mmap  --modeled-by NAME\n"
 	       "  --widths LIST (4,8; each 1..32)  --cond-hidden N (0)  --spectral-norm  --init-from CKPT  --freeze-tiers LIST\n"
 	       "  --knob-boost NAME=mult,...  --per-tier-clip  --skip-nonfinite-grad\n"
+	       "  --gamma-bound G (0=off; G<0 positive-only)  --beta-bound B (0)  --act-bound S (0)   soft bounds, export schema 4\n"
 	       "  --rollback-factor (0=off) --rollback-lr-scale (0.5) --rollback-every (25) --rollback-patience (1)\n"
 	       "  --rollback-lr-recover (0)  --max-rollbacks (5)  --skip-param-sensitivity  --skip-per-combo-esr\n"
 	       "  --device cpu|auto  --amp off  (only these values)\n"

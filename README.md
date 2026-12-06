@@ -120,3 +120,5 @@ Also missing (no option involved):
 ## Licence
 
 MIT, see LICENSE. Third-party code: see THIRD_PARTY_NOTICES.md.
+
+Thanks to Mike Oliphant's [cpugrad](https://github.com/mikeoliphant/cpugrad) (MIT), whose approach to CPU training of NAM models inspired this trainer and whose bundled PFFFT copy is used here.

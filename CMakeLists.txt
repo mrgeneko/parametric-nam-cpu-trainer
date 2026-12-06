@@ -64,6 +64,22 @@ if(BUILD_TESTING)
     add_test(NAME ${group} COMMAND pnam-tests ${group} ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures
              $<TARGET_FILE:pnam-toy-dataset> ${CMAKE_CURRENT_BINARY_DIR}/test_work_${group})
   endforeach()
+  # The other kernel layout (planar on ARM, interleaved on x86) is built into its own test binary and must give the
+  # same results against the PyTorch fixtures, including training and resume.
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64" OR CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64")
+    set(PNAM_ALT_PLANAR 0)
+  else()
+    set(PNAM_ALT_PLANAR 1)
+  endif()
+  add_executable(pnam-tests-alt tests/tests.cpp src/model.cpp)
+  target_compile_definitions(pnam-tests-alt PRIVATE PNAM_PLANAR=${PNAM_ALT_PLANAR})
+  target_compile_options(pnam-tests-alt PRIVATE ${SIMD_FLAGS} -Wno-unknown-pragmas -Wno-psabi)
+  set_source_files_properties(src/model.cpp PROPERTIES COMPILE_OPTIONS "-O3;-ffast-math")
+  target_link_libraries(pnam-tests-alt PRIVATE pnam)
+  foreach(group model runs resume feature_runs)
+    add_test(NAME alt_${group} COMMAND pnam-tests-alt ${group} ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures
+             $<TARGET_FILE:pnam-toy-dataset> ${CMAKE_CURRENT_BINARY_DIR}/test_work_alt_${group})
+  endforeach()
   add_test(NAME end_to_end
            COMMAND ${CMAKE_COMMAND} -DTRAIN=$<TARGET_FILE:pnam-train> -DTOY=$<TARGET_FILE:pnam-toy-dataset>
                    -DRENDER=$<TARGET_FILE:pnam-render> -DWORK=${CMAKE_CURRENT_BINARY_DIR}/test_work_e2e

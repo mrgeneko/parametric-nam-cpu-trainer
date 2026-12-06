@@ -2,7 +2,7 @@
 
 ## PFFFT (third_party/pffft)
 
-A copy of pffft.c and pffft.h, statically linked. FFTPACK licence (BSD-style, permissive). Text from the source header:
+A copy of pffft.c and pffft.h (Julien Pommier's PFFFT; this copy is byte-identical to the one bundled in mikeoliphant/cpugrad under `deps/pffft`), statically linked. FFTPACK licence (BSD-style, permissive). Text from the source header:
 
 ```
 Copyright (c) 2013  Julien Pommier ( pommier@modartt.com )

@@ -12,6 +12,7 @@ struct Schedule {
 	static constexpr double RESTART_FLOOR_MIN_RATIO = 10.0;
 	bool openEnded = false;
 	long t0 = 50, tMult = 2, tMax = 100;
+	double gamma = 0; // > 0: ExponentialLR, lr *= gamma each epoch (a fixed --epochs run)
 	long tCur = 0, tI = 50, lastEpoch = 0;
 	double baseLr[2] = {0, 0};
 	double lastLr[2] = {0, 0};

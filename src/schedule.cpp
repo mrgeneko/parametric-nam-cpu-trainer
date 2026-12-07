@@ -39,6 +39,10 @@ void Schedule::step(AdamW& opt) {
 		applyLr(opt);
 		return;
 	}
+	if (gamma > 0) {
+		for (int k = 0; k < 2; k++) lastLr[k] = opt.lr[k] *= gamma;
+		return;
+	}
 	// torch's recursive ("chainable") form of CosineAnnealingLR, eta_min 0
 	const long t = lastEpoch;
 	for (int k = 0; k < 2; k++) {

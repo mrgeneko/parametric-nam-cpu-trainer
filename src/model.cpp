@@ -95,6 +95,7 @@ std::vector<char> Layout::filmMask() const {
 std::vector<char> Layout::trainableMask() const {
 	std::vector<char> m(total, 1);
 	for (size_t k = l[NL - 1].l1; k < l[NL - 1].film; k++) m[k] = 0;
+	if (freezeHeadScale) m[total - 1] = 0;
 	return m;
 }
 

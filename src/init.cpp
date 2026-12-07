@@ -44,7 +44,7 @@ std::vector<float> initWeights(const Layout& lo, TorchRng& rng) {
 	}
 	weight(lo.head, static_cast<size_t>(HEAD_KERNEL) * C, C * HEAD_KERNEL);
 	bias(lo.head + static_cast<size_t>(HEAD_KERNEL) * C, 1, C * HEAD_KERNEL);
-	w[lo.total - 1] = 1.f;
+	w[lo.total - 1] = Layout::headScaleInit;
 	return w;
 }
 

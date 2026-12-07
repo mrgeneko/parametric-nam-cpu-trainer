@@ -32,6 +32,8 @@ struct Layout {
 	std::vector<char> filmMask() const;
 	// false for the last layer's l1x1, which never receives a gradient
 	std::vector<char> trainableMask() const;
+	static inline float headScaleInit = 1.f;
+	static inline bool freezeHeadScale = false; // --head-scale: the output scale is a constant, as in the official trainer
 };
 
 // Given the model output y[0..T), returns the example's loss; if dy is non-null writes d(loss)/dy.

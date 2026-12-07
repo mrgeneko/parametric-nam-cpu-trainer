@@ -113,6 +113,7 @@ Options parseOptions(const std::vector<std::string>& args) {
 			w.insert(static_cast<int>(n));
 		}
 		if (!w.empty()) o.widths.assign(w.begin(), w.end());
+		o.widthsGiven = true;
 	};
 	dbl("--rollback-factor", o.rollbackFactor);
 	dbl("--rollback-lr-scale", o.rollbackLrScale);
@@ -121,6 +122,7 @@ Options parseOptions(const std::vector<std::string>& args) {
 	lng("--rollback-lr-recover", o.rollbackLrRecover);
 	lng("--max-rollbacks", o.maxRollbacks);
 	lng("--cond-hidden", o.condHidden);
+	lng("--static-delay", o.staticDelay);
 	str("--init-from", o.initFrom);
 	valued["--freeze-tiers"] = [&o](const std::string& v) { o.freezeTiers = split(v); };
 	valued["--knob-boost"] = [&o](const std::string& v) {
@@ -141,6 +143,7 @@ Options parseOptions(const std::vector<std::string>& args) {
 			if (!seen) o.knobBoost.emplace_back(name, m);
 		}
 	};
+	flags["--static"] = [&] { o.staticMode = true; };
 	flags["--per-tier-clip"] = [&] { o.perTierClip = true; };
 	flags["--skip-nonfinite-grad"] = [&] { o.skipNonfiniteGrad = true; };
 	flags["--spectral-norm"] = [&] { o.spectralNorm = true; };
@@ -185,6 +188,13 @@ Options parseOptions(const std::vector<std::string>& args) {
 		if (!ok) throw std::runtime_error(what);
 	};
 	require(!o.dataset.empty(), "--dataset is required");
+	if (o.staticMode) {
+		if (!o.widthsGiven) o.widths = {3, 8};
+		require(o.condHidden == 0 && !o.spectralNorm && o.knobBoost.empty(),
+		        "--static has no knobs: --cond-hidden, --spectral-norm and --knob-boost do not apply");
+	} else {
+		require(o.staticDelay == 0, "--static-delay needs --static");
+	}
 	require(!o.output.empty(), "--output is required");
 	require(o.loss == "esr" || o.loss == "mse", "--loss must be esr or mse");
 	require(o.epochs >= 0, "--epochs must be >= 0");
@@ -239,6 +249,7 @@ Json Options::toJson() const {
 	std::string boost;
 	for (const auto& k : knobBoost) boost += (boost.empty() ? "" : ",") + k.first + "=" + std::to_string(k.second);
 	j.set("seed", seed).set("clip_norm", clipNorm).set("widths", w);
+	j.set("static", staticMode).set("static_delay", staticDelay);
 	j.set("cond_hidden", condHidden).set("per_tier_clip", perTierClip).set("skip_nonfinite_grad", skipNonfiniteGrad).set("spectral_norm", spectralNorm);
 	j.set("rollback_factor", rollbackFactor).set("rollback_lr_scale", rollbackLrScale).set("rollback_every", rollbackEvery);
 	j.set("rollback_patience", rollbackPatience).set("rollback_lr_recover", rollbackLrRecover);
@@ -263,6 +274,11 @@ std::string usageText() {
 	       "  --rollback-factor (0=off) --rollback-lr-scale (0.5) --rollback-every (25) --rollback-patience (1)\n"
 	       "  --rollback-lr-recover (0)  --max-rollbacks (5)  --skip-param-sensitivity  --skip-per-combo-esr\n"
 	       "  --device cpu|auto  --amp off  (only these values)\n"
+	       "Static (single-setting) model:\n"
+	       "  --static   --dataset DIR holds input.wav (or sweep.wav) and target.wav, optional config.json (name, gear_*);\n"
+	       "             trains with no knobs; one width writes a plain WaveNet .nam, several (default 3,8) a\n"
+	       "             SlimmableContainer of WaveNets, with the FiLM constants folded into the weights\n"
+	       "  --static-delay N   samples the target lags the input (negative: leads)\n"
 	       "Own:\n"
 	       "  --threads N   worker threads (default: all logical CPUs)\n";
 }

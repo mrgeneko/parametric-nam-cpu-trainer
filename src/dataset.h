@@ -18,14 +18,18 @@ public:
 	static constexpr int HOLDOUT_BLOCKS = 8;
 	// dir holds sweep.wav, outputs.npy, params.csv, config.json
 	Dataset(const std::string& dir, long cropLen, double holdoutFrac, bool mmap);
+	// A static (zero-knob) capture: dir holds input.wav (or sweep.wav) and target.wav, and optionally config.json for the
+	// metadata. `delay` samples is how far the target lags the input (negative: leads). One combo, no knobs.
+	struct StaticTag {};
+	Dataset(const std::string& dir, long cropLen, double holdoutFrac, long delay, StaticTag);
 
 	Json config;                         // config.json
 	std::vector<std::string> paramNames; // config "knobs"
 	std::vector<float> input;            // sweep.wav
 	int numParams() const { return static_cast<int>(paramNames.size()); }
-	long numCombos() const { return static_cast<long>(knobs_.size() / paramNames.size()); }
+	long numCombos() const { return nCombos_; }
 	long cropLen() const { return crop_; }
-	const float* knobs(long combo) const { return &knobs_[combo * paramNames.size()]; }
+	const float* knobs(long combo) const { return knobs_.empty() ? nullptr : &knobs_[combo * paramNames.size()]; }
 	std::vector<double> knobValues(long combo) const { // as written in params.csv
 		const auto from = values_.begin() + combo * static_cast<long>(paramNames.size());
 		return {from, from + paramNames.size()};
@@ -38,7 +42,7 @@ public:
 	void fill(Batch& b, int e, long combo, long start) const;
 
 private:
-	long crop_;
+	long crop_, nCombos_ = 0;
 	std::vector<float> knobs_, loaded_;
 	std::vector<double> values_;
 	std::unique_ptr<MappedFile> map_;
@@ -46,7 +50,7 @@ private:
 	size_t outRows_ = 0, outLen_ = 0;
 	std::vector<std::pair<long, long>> holdout_, gaps_;
 	std::vector<long> cum_;
-	void buildHoldout(double frac);
+	void buildHoldout(double frac, bool isStatic = false);
 };
 
 class FixedWindows {

@@ -11,6 +11,10 @@
 namespace pnam {
 
 namespace {
+std::pair<Layout, std::vector<float>> parseStaticModel(const Json& nam, const std::string& path);
+} // namespace
+
+namespace {
 
 bool isTruthy(const Json* j) { return j && !j->isNull() && !(j->type == Json::String && j->str.empty()); }
 
@@ -184,11 +188,18 @@ std::string namVariant(const std::string& output, const std::string& tag) {
 
 NamModel readNam(const std::string& path) {
 	const Json nam = Json::parse(readFile(path));
+	if (nam.at("architecture").asString() == "WaveNet") return readStaticNam(path);
 	if (nam.at("architecture").asString() != "SlimmableContainer")
 		throw std::runtime_error(path + ": only SlimmableContainer files are supported");
 	NamModel m;
 	for (const auto& s : nam.at("config").at("submodels").items) {
 		const Json& model = s.at("model");
+		if (model.at("architecture").asString() == "WaveNet") {
+			auto [slo, sw] = parseStaticModel(model, path);
+			m.layouts.push_back(slo);
+			m.weights.push_back(std::move(sw));
+			continue;
+		}
 		const Json& cfg = model.at("config");
 		const Json& par = cfg.at("parametric");
 		int H = 0;
@@ -216,6 +227,219 @@ NamModel readNam(const std::string& path) {
 		m.weights.push_back(std::move(w));
 	}
 	if (m.layouts.empty()) throw std::runtime_error(path + ": no submodels");
+	return m;
+}
+
+namespace {
+
+Json filmOff() {
+	Json j = Json::object();
+	j.set("active", Json(false)).set("shift", Json(true)).set("groups", Json(1));
+	return j;
+}
+
+// tensors that a static file carries: the layout's, without each layer's FiLM weights and bias
+std::vector<std::pair<size_t, size_t>> staticTensors(const Layout& lo) {
+	std::vector<std::pair<size_t, size_t>> t;
+	for (const auto& e : lo.tensors()) {
+		bool film = false;
+		for (int l = 0; l < NL; l++) film |= e.first == lo.l[l].film || e.first == lo.l[l].filmb;
+		if (!film) t.push_back(e);
+	}
+	return t;
+}
+
+} // namespace
+
+std::vector<float> staticWeights(const Layout& lo, const std::vector<float>& w) {
+	if (lo.P != 0) throw std::runtime_error("a static model has no knobs");
+	std::vector<float> f = w;
+	const int C = lo.C;
+	for (int l = 0; l < NL; l++) {
+		const auto& o = lo.l[l];
+		const size_t K = KERNEL[l];
+		for (int c = 0; c < C; c++) {
+			const float g = w[o.filmb + c], b = w[o.filmb + C + c];
+			for (size_t i = 0; i < static_cast<size_t>(C) * K; i++) f[o.conv + c * C * K + i] *= g;
+			f[o.convb + c] = g * w[o.convb + c] + b;
+			f[o.mix + c] *= g;
+		}
+	}
+	std::vector<float> out;
+	for (const auto& [off, n] : staticTensors(lo)) out.insert(out.end(), f.begin() + off, f.begin() + off + n);
+	return out;
+}
+
+Json exportStaticNam(Engine& engine, const std::vector<std::vector<float>>& weights, const Json& config,
+                     const std::vector<float>& input) {
+	const auto& layouts = engine.layouts();
+	if (layouts[0].P != 0) throw std::runtime_error("a static export needs no knobs");
+	const int sampleRate = 48000;
+
+	Json inputLevel;
+	if (const Json* o = config.find("input_level_dbu"); o && !o->isNull()) inputLevel = Json(o->asNumber());
+	else if (const double v = inputV0dbfs(config.find("schx")); v != 0)
+		inputLevel = Json(20.0 * std::log10((v / std::sqrt(2.0)) / 0.7746));
+
+	const std::vector<float> clip(input.begin(), input.begin() + std::min<size_t>(input.size(), sampleRate * 10));
+	auto build = [&](size_t tier) {
+	const Layout& lo = layouts[tier];
+	double gain = 1.0;
+	if (!clip.empty()) {
+		const auto out = engine.render(static_cast<int>(tier), weights[tier], clip, {});
+		double e = 0;
+		for (float v : out) e += static_cast<double>(v) * v;
+		const float rms = static_cast<float>(std::sqrt(e / static_cast<double>(out.size())));
+		if (rms > 1e-8) gain = std::pow(10.0, -18.0 / 20.0) / rms;
+	}
+
+	Json w = Json::array();
+	for (float v : staticWeights(lo, weights[tier])) w.push(Json(static_cast<double>(v)));
+	const double headScale = weights[tier].back();
+
+	Json kernels = Json::array(), dilations = Json::array(), acts = Json::array(), gating = Json::array(), second = Json::array();
+	for (int l = 0; l < NL; l++) {
+		kernels.push(Json(KERNEL[l]));
+		dilations.push(Json(DILATION[l]));
+		Json a = Json::object();
+		a.set("type", Json("LeakyReLU")).set("negative_slope", Json(0.01));
+		acts.push(a);
+		gating.push(Json("none"));
+		second.push(Json());
+	}
+	Json head = Json::object();
+	head.set("out_channels", Json(1)).set("kernel_size", Json(HEAD_KERNEL)).set("bias", Json(true));
+	Json head1 = Json::object();
+	head1.set("active", Json(false)).set("out_channels", Json(1)).set("groups", Json(1));
+	Json l1 = Json::object();
+	l1.set("active", Json(true)).set("groups", Json(1));
+	Json layer = Json::object();
+	layer.set("input_size", Json(1)).set("condition_size", Json(1)).set("head", head).set("channels", Json(lo.C));
+	layer.set("kernel_sizes", kernels).set("dilations", dilations).set("activation", acts).set("bottleneck", Json(lo.C));
+	layer.set("head1x1", head1).set("layer1x1", l1).set("groups_input", Json(1)).set("groups_input_mixin", Json(1));
+	for (const char* k : {"conv_pre_film", "conv_post_film", "input_mixin_pre_film", "input_mixin_post_film",
+	                      "activation_pre_film", "activation_post_film", "layer1x1_post_film", "head1x1_post_film"})
+		layer.set(k, filmOff());
+	layer.set("gating_mode", gating).set("secondary_activation", second).set("slimmable", Json());
+	Json layers = Json::array();
+	layers.push(layer);
+	Json cfg = Json::object();
+	cfg.set("layers", layers).set("head", Json()).set("head_scale", Json(headScale));
+
+	const std::time_t t = std::time(nullptr);
+	const std::tm now = *std::localtime(&t);
+	Json date = Json::object();
+	date.set("year", now.tm_year + 1900).set("month", now.tm_mon + 1).set("day", now.tm_mday);
+	date.set("hour", now.tm_hour).set("minute", now.tm_min).set("second", now.tm_sec);
+	Json meta = Json::object();
+	auto add = [&](const char* key, const Json& v) {
+		if (isTruthy(&v)) meta.set(key, v);
+	};
+	auto get = [&](const char* key, const Json& dflt) {
+		const Json* j = config.find(key);
+		return j ? *j : dflt;
+	};
+	add("date", date);
+	add("loudness", Json(-18.0));
+	add("gain", Json(gain));
+	add("input_level_dbu", inputLevel);
+	add("name", get("name", get("circuit", Json(""))));
+	add("modeled_by", get("modeled_by", Json("")));
+	add("gear_make", get("gear_make", Json("")));
+	add("gear_model", get("gear_model", get("circuit", Json(""))));
+	add("gear_type", get("gear_type", Json("amp")));
+	add("tone_type", get("tone_type", Json("")));
+
+	Json nam = Json::object();
+	nam.set("version", "0.7.0").set("metadata", meta).set("architecture", "WaveNet").set("config", cfg);
+	nam.set("sample_rate", sampleRate).set("weights", w);
+	return nam;
+	};
+
+	std::vector<Json> subs;
+	for (size_t i = 0; i < layouts.size(); i++) subs.push_back(build(i));
+	if (subs.size() == 1) return subs[0];
+	// several widths: a SlimmableContainer of WaveNets, as the parametric export does
+	Json list = Json::array();
+	const size_t n = subs.size();
+	for (size_t i = 0; i < n; i++) {
+		Json e = Json::object();
+		e.set("max_value", Json(std::nearbyint(static_cast<double>(i + 1) / n * 1e6) / 1e6)).set("model", subs[i]);
+		list.push(e);
+	}
+	Json meta = Json::object();
+	for (const auto& m : subs.back().at("metadata").members)
+		if (m.first != "gain") meta.set(m.first, m.second);
+	meta.set("gain", subs.back().at("metadata").at("gain"));
+	Json cfg = Json::object();
+	cfg.set("submodels", list);
+	Json nam = Json::object();
+	nam.set("version", "0.7.0").set("architecture", "SlimmableContainer").set("config", cfg);
+	nam.set("weights", Json::array()).set("metadata", meta).set("sample_rate", sampleRate);
+	return nam;
+}
+
+namespace {
+
+// one plain WaveNet model of this trainer's architecture -> its zero-knob layout and weights (FiLM scale 1, shift 0)
+std::pair<Layout, std::vector<float>> parseStaticModel(const Json& nam, const std::string& path) {
+	if (nam.at("architecture").asString() != "WaveNet") throw std::runtime_error(path + ": not a WaveNet model");
+	const Json& cfg = nam.at("config");
+	if (cfg.at("layers").items.size() != 1 || !cfg.at("head").isNull())
+		throw std::runtime_error(path + ": only a single layer array with no extra head is supported");
+	const Json& L = cfg.at("layers").items[0];
+	auto fail = [&](const char* what) { throw std::runtime_error(path + ": unsupported " + what + " (this trainer's architecture only)"); };
+	const int C = static_cast<int>(L.at("channels").asNumber());
+	if (C < 1 || C > MAX_CHANNELS) fail("channel count");
+	if (static_cast<int>(L.at("bottleneck").asNumber()) != C) fail("bottleneck");
+	if (L.at("kernel_sizes").items.size() != NL || L.at("dilations").items.size() != NL) fail("layer count");
+	for (int l = 0; l < NL; l++) {
+		if (static_cast<int>(L.at("kernel_sizes").items[l].asNumber()) != KERNEL[l] ||
+		    static_cast<int>(L.at("dilations").items[l].asNumber()) != DILATION[l])
+			fail("kernel or dilation");
+		const Json& a = L.at("activation").items.at(l);
+		if (a.at("type").asString() != "LeakyReLU" || std::fabs(a.at("negative_slope").asNumber() - 0.01) > 1e-12)
+			fail("activation");
+		if (L.at("gating_mode").items.at(l).asString() != "none") fail("gating");
+	}
+	const Json& h = L.at("head");
+	if (static_cast<int>(h.at("kernel_size").asNumber()) != HEAD_KERNEL || !h.at("bias").boolean ||
+	    static_cast<int>(h.at("out_channels").asNumber()) != 1)
+		fail("head");
+	if (L.at("head1x1").at("active").boolean || !L.at("layer1x1").at("active").boolean) fail("1x1 convolutions");
+	for (const char* k : {"conv_pre_film", "conv_post_film", "input_mixin_pre_film", "input_mixin_post_film",
+	                      "activation_pre_film", "activation_post_film", "layer1x1_post_film", "head1x1_post_film"})
+		if (L.at(k).at("active").boolean) fail("FiLM");
+	if (L.at("groups_input").asNumber() != 1 || L.at("groups_input_mixin").asNumber() != 1) fail("grouped convolutions");
+
+	const Layout lo(C, 0, 0);
+	std::vector<float> src;
+	for (const auto& v : nam.at("weights").items) src.push_back(static_cast<float>(v.asNumber()));
+	const auto tensors = staticTensors(lo);
+	size_t n = 0;
+	for (const auto& e : tensors) n += e.second;
+	if (src.size() != n) throw std::runtime_error(path + ": wrong weight count");
+	std::vector<float> w(lo.total, 0.f);
+	size_t at = 0;
+	for (const auto& [off, len] : tensors) {
+		std::copy(src.begin() + at, src.begin() + at + len, w.begin() + off);
+		at += len;
+	}
+	for (int l = 0; l < NL; l++) {
+		std::fill(w.begin() + lo.l[l].filmb, w.begin() + lo.l[l].filmb + C, 1.f);
+		std::fill(w.begin() + lo.l[l].filmb + C, w.begin() + lo.l[l].filmb + 2 * C, 0.f);
+	}
+	return {lo, std::move(w)};
+}
+
+} // namespace
+
+NamModel readStaticNam(const std::string& path) {
+	const Json nam = Json::parse(readFile(path));
+	NamModel m;
+	auto [lo, w] = parseStaticModel(nam, path);
+	m.layouts.push_back(lo);
+	m.weights.push_back(std::move(w));
 	return m;
 }
 

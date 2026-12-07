@@ -236,7 +236,8 @@ struct Run {
 		// initial values come from the generator the sampler also uses
 		for (int i = 0; i < nt; i++)
 			if (spectral[i].on()) initWeights(layouts[i], torch);
-		writeFileAtomic(path, exportNam(*engine, w, ds->config, ds->input).dump());
+		writeFileAtomic(path, (opt.staticMode ? exportStaticNam(*engine, w, ds->config, ds->input)
+		                                      : exportNam(*engine, w, ds->config, ds->input)).dump());
 	}
 
 	Checkpoint checkpoint(long epoch) const {
@@ -311,7 +312,10 @@ int train(Options options) {
 	run.numpy = NumpyRng(static_cast<uint32_t>(opt.seed));
 
 	std::fprintf(stderr, "\nLoading dataset from %s ...\n", opt.dataset.c_str());
-	run.ds = std::make_unique<Dataset>(opt.dataset, opt.cropLen, opt.holdoutFrac, opt.mmap);
+	if (opt.staticMode)
+		run.ds = std::make_unique<Dataset>(opt.dataset, opt.cropLen, opt.holdoutFrac, opt.staticDelay, Dataset::StaticTag{});
+	else
+		run.ds = std::make_unique<Dataset>(opt.dataset, opt.cropLen, opt.holdoutFrac, opt.mmap);
 	Dataset& ds = *run.ds;
 	const long nCombos = ds.numCombos();
 	const long floor = opt.valSplit > 0 ? static_cast<long>(std::ceil(1 / opt.valSplit)) : 1;
@@ -593,7 +597,7 @@ int train(Options options) {
 		std::fprintf(stderr, "  Composed best-of-every-tier container\n");
 	}
 
-	if (!opt.skipParamSensitivity) {
+	if (!opt.skipParamSensitivity && !opt.staticMode) {
 		std::fprintf(stderr, "\nParameter sensitivity check ...\n");
 		const std::vector<float> clip(ds.input.begin(), ds.input.begin() + std::min<size_t>(ds.input.size(), 48000));
 		for (int i = 0; i < nt; i++) {
@@ -606,7 +610,7 @@ int train(Options options) {
 			}
 		}
 	}
-	if (!opt.skipPerComboEsr) {
+	if (!opt.skipPerComboEsr && !opt.staticMode) {
 		std::fprintf(stderr, "\nPer-combination ESR check ...\n");
 		std::vector<std::vector<double>> knobs;
 		for (long c = 0; c < ds.numCombos(); c++) knobs.push_back(ds.knobValues(c));
@@ -623,7 +627,7 @@ int train(Options options) {
 
 	std::fprintf(stderr, "\nExporting to %s ...\n", opt.output.c_str());
 	run.writeNam(final, opt.output);
-	std::fprintf(stderr, "  Architecture: SlimmableContainer\n");
+	std::fprintf(stderr, "  Architecture: %s\n", opt.staticMode ? "WaveNet (static, FiLM folded)" : "SlimmableContainer");
 	for (int i = 0; i < nt; i++) {
 		const double v = std::nearbyint(static_cast<double>(i + 1) / nt * 1e6) / 1e6;
 		std::fprintf(stderr, "    max_value=%s  %dch  %zu weights\n", pythonFloat(v).c_str(), run.layouts[i].C,
@@ -633,7 +637,7 @@ int train(Options options) {
 	const NamModel back = readNam(opt.output);
 	for (int i = 0; i < nt; i++) {
 		const double d = outputDifference(*run.engine, i, final[i], back.weights.at(i));
-		std::fprintf(stderr, "    [%s] round-trip %s max_diff=%.2e\n", run.wlabel[i].c_str(), d <= 1e-6 ? "OK" : "WARN", d);
+		std::fprintf(stderr, "    [%s] round-trip %s max_diff=%.2e\n", run.wlabel[i].c_str(), d <= (opt.staticMode ? 1e-4 : 1e-6) ? "OK" : "WARN", d);
 	}
 	std::fprintf(stderr, "\nDone. Model saved to %s\n", opt.output.c_str());
 	return 0;

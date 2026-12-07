@@ -12,6 +12,14 @@ namespace pnam {
 Json exportNam(Engine& engine, const std::vector<std::vector<float>>& weights, const Json& datasetConfig,
                const std::vector<float>& input);
 
+// Static (zero-knob) models: a plain WaveNet .nam, as the official trainer writes it. The per-layer FiLM constants
+// (scale and shift, which with no knobs are plain parameters) are folded into the layer's conv weights, bias and input
+// mix, so the file has no FiLM and loads in a stock plugin. weights[0] is the single tier.
+Json exportStaticNam(Engine& engine, const std::vector<std::vector<float>>& weights, const Json& datasetConfig,
+                     const std::vector<float>& input);
+// the folded weights in the file's order (the layout's tensors without the FiLM ones)
+std::vector<float> staticWeights(const Layout& lo, const std::vector<float>& w);
+
 // model.param.nam + "best_lite" -> model.best_lite.param.nam
 std::string namVariant(const std::string& output, const std::string& tag);
 
@@ -21,7 +29,9 @@ struct NamModel {
 	std::vector<std::string> paramNames;
 	std::vector<double> paramDefaults;
 };
-// reads containers of skip-head models, schema_version 1 or 3 (knob encoder)
+// reads containers of skip-head models, schema_version 1 or 3 (knob encoder), and static WaveNet files of this
+// architecture (one layout with no knobs; FiLM scale 1 and shift 0)
 NamModel readNam(const std::string& path);
+NamModel readStaticNam(const std::string& path);
 
 } // namespace pnam

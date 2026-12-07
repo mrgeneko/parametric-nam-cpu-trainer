@@ -123,6 +123,8 @@ Options parseOptions(const std::vector<std::string>& args) {
 	lng("--max-rollbacks", o.maxRollbacks);
 	lng("--cond-hidden", o.condHidden);
 	lng("--static-delay", o.staticDelay);
+	dbl("--head-scale", o.headScale);
+	dbl("--lr-gamma", o.lrGamma);
 	str("--init-from", o.initFrom);
 	valued["--freeze-tiers"] = [&o](const std::string& v) { o.freezeTiers = split(v); };
 	valued["--knob-boost"] = [&o](const std::string& v) {
@@ -156,6 +158,7 @@ Options parseOptions(const std::vector<std::string>& args) {
 	flags["--skip-per-combo-esr"] = [&] { o.skipPerComboEsr = true; };
 	flags["--help"] = flags["-h"] = [&] { o.help = true; };
 
+	std::set<std::string> seen;
 	for (size_t i = 0; i < args.size(); i++) {
 		std::string name = args[i], value;
 		bool inlineValue = false;
@@ -167,6 +170,7 @@ Options parseOptions(const std::vector<std::string>& args) {
 				inlineValue = true;
 			}
 		}
+		seen.insert(name);
 		if (UNSUPPORTED.count(name))
 			throw std::runtime_error(name + " is a param_train.py option that this trainer does not implement "
 			                                "(see README.md)");
@@ -190,6 +194,12 @@ Options parseOptions(const std::vector<std::string>& args) {
 	require(!o.dataset.empty(), "--dataset is required");
 	if (o.staticMode) {
 		if (!o.widthsGiven) o.widths = {3, 8};
+		// measured on an ACM capture against the official trainer (3 seeds each): a constant output scale of 0.01 is
+		// what closes the gap at width 3; the other values were the best of the ones tried
+		if (!seen.count("--lr")) o.lr = 4e-3;
+		if (!seen.count("--film-lr-mult")) o.filmLrMult = 1.0;
+		if (!seen.count("--pre-emph")) o.preEmph = 0;
+		if (!seen.count("--head-scale")) o.headScale = 0.01;
 		require(o.condHidden == 0 && !o.spectralNorm && o.knobBoost.empty(),
 		        "--static has no knobs: --cond-hidden, --spectral-norm and --knob-boost do not apply");
 	} else {
@@ -210,6 +220,7 @@ Options parseOptions(const std::vector<std::string>& args) {
 	        "--pre-emph, --mrstft-weight and --esr-floor must be >= 0");
 	require(o.seed >= 0 && o.seed <= 0xffffffffL, "--seed must be in [0, 2^32)");
 	require(o.threads >= 0, "--threads must be >= 0");
+	require(o.headScale >= 0 && o.lrGamma >= 0 && o.lrGamma <= 1, "--head-scale must be >= 0 and --lr-gamma in [0, 1]");
 	require(o.condHidden >= 0 && o.condHidden <= 1024, "--cond-hidden must be 0..1024");
 	require(o.initFrom.empty() || o.resume.empty(),
 	        "--init-from and --resume are mutually exclusive: one starts a new run from old weights, the other continues one");
@@ -249,7 +260,7 @@ Json Options::toJson() const {
 	std::string boost;
 	for (const auto& k : knobBoost) boost += (boost.empty() ? "" : ",") + k.first + "=" + std::to_string(k.second);
 	j.set("seed", seed).set("clip_norm", clipNorm).set("widths", w);
-	j.set("static", staticMode).set("static_delay", staticDelay);
+	j.set("head_scale", headScale).set("lr_gamma", lrGamma).set("static", staticMode).set("static_delay", staticDelay);
 	j.set("cond_hidden", condHidden).set("per_tier_clip", perTierClip).set("skip_nonfinite_grad", skipNonfiniteGrad).set("spectral_norm", spectralNorm);
 	j.set("rollback_factor", rollbackFactor).set("rollback_lr_scale", rollbackLrScale).set("rollback_every", rollbackEvery);
 	j.set("rollback_patience", rollbackPatience).set("rollback_lr_recover", rollbackLrRecover);
@@ -279,6 +290,8 @@ std::string usageText() {
 	       "             trains with no knobs; one width writes a plain WaveNet .nam, several (default 3,8) a\n"
 	       "             SlimmableContainer of WaveNets, with the FiLM constants folded into the weights\n"
 	       "  --static-delay N   samples the target lags the input (negative: leads)\n"
+	       "             static defaults: --lr 4e-3 --film-lr-mult 1 --pre-emph 0 --head-scale 0.01 (0 = learned scale)\n"
+	       "  --head-scale X   constant output scale; --lr-gamma G   exponential lr decay per epoch instead of cosine\n"
 	       "Own:\n"
 	       "  --threads N   worker threads (default: all logical CPUs)\n";
 }

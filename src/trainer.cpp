@@ -279,6 +279,10 @@ int train(Options options) {
 	Run run;
 	run.opt = std::move(options);
 	Options& opt = run.opt;
+	if (opt.headScale > 0) {
+		Layout::headScaleInit = static_cast<float>(opt.headScale);
+		Layout::freezeHeadScale = true;
+	}
 	const int nt = static_cast<int>(opt.widths.size()), full = nt - 1;
 	run.nt = nt;
 	run.full = full;
@@ -405,6 +409,7 @@ int train(Options options) {
 	run.sched.t0 = opt.restartPeriod;
 	run.sched.tMult = opt.restartMult;
 	run.sched.tMax = openEnded ? 1 : opt.epochs;
+	run.sched.gamma = openEnded ? 0 : opt.lrGamma;
 	run.sched.start(run.adam);
 
 	long startEpoch = 1;

@@ -41,6 +41,7 @@ struct Options {
 	std::vector<std::string> freezeTiers;
 	bool staticMode = false, widthsGiven = false; // --static: a zero-knob model from input.wav + target.wav
 	long staticDelay = 0;
+	double headScale = 0, lrGamma = 0; // --head-scale X: constant output scale; --lr-gamma G: exponential decay per epoch
 	bool help = false;
 	Json toJson() const;
 };

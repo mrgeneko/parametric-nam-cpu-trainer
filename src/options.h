@@ -39,6 +39,8 @@ struct Options {
 	std::vector<std::pair<std::string, double>> knobBoost;
 	std::string initFrom;
 	std::vector<std::string> freezeTiers;
+	bool staticMode = false, widthsGiven = false; // --static: a zero-knob model from input.wav + target.wav
+	long staticDelay = 0;
 	bool help = false;
 	Json toJson() const;
 };

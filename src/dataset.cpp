@@ -97,6 +97,7 @@ Dataset::Dataset(const std::string& dir, long cropLen, double holdoutFrac, bool 
 		throw std::runtime_error("outputs.npy has fewer rows than params.csv has successful rows");
 	for (const auto& r : rows) values_.insert(values_.end(), r.second.begin(), r.second.end());
 	for (double v : values_) knobs_.push_back(static_cast<float>(v));
+	nCombos_ = static_cast<long>(knobs_.size() / paramNames.size());
 
 	buildHoldout(holdoutFrac);
 
@@ -113,13 +114,40 @@ Dataset::Dataset(const std::string& dir, long cropLen, double holdoutFrac, bool 
 		}
 }
 
+Dataset::Dataset(const std::string& dir, long cropLen, double holdoutFrac, long delay, StaticTag) : crop_(cropLen) {
+	namespace fs = std::filesystem;
+	const auto join = [&](const char* name) { return (fs::path(dir) / name).string(); };
+	config = fs::exists(join("config.json")) ? Json::parse(readFile(join("config.json"))) : Json::object();
+	config.set("static", Json(true));
+	const std::string inPath = fs::exists(join("input.wav")) ? join("input.wav") : join("sweep.wav");
+	if (!fs::exists(inPath)) throw std::runtime_error(dir + ": input.wav (or sweep.wav) not found");
+	if (!fs::exists(join("target.wav"))) throw std::runtime_error(dir + ": target.wav not found");
+	input = readWav(inPath);
+	loaded_ = readWav(join("target.wav"));
+	// the target lags the input by `delay` samples: drop the input's tail or the target's head so they line up
+	if (delay > 0) {
+		if (static_cast<size_t>(delay) >= loaded_.size()) throw std::runtime_error("--static-delay is longer than the target");
+		loaded_.erase(loaded_.begin(), loaded_.begin() + delay);
+	} else if (delay < 0) {
+		if (static_cast<size_t>(-delay) >= input.size()) throw std::runtime_error("--static-delay is longer than the input");
+		input.erase(input.begin(), input.begin() - delay);
+	}
+	outputs_ = loaded_.data();
+	outRows_ = 1;
+	outLen_ = loaded_.size();
+	nCombos_ = 1;
+	if (input.size() != loaded_.size())
+		std::fprintf(stderr, "  NOTE: input has %zu samples, target %zu; using the shorter\n", input.size(), loaded_.size());
+	buildHoldout(holdoutFrac, true);
+}
+
 long Dataset::signalLength() const { return static_cast<long>(std::min(input.size(), outLen_)); }
 
-void Dataset::buildHoldout(double frac) {
+void Dataset::buildHoldout(double frac, bool isStatic) {
 	const long sigLen = signalLength();
 	if (frac > 0) {
 		long r0 = 0, r1 = sigLen;
-		const Json* in = config.find("input");
+		const Json* in = isStatic ? nullptr : config.find("input");
 		const Json* br = in && in->type == Json::Object ? in->find("build_recipe") : nullptr;
 		const Json* src = br && br->type == Json::Object ? br->find("source") : nullptr;
 		const Json* args = br && br->type == Json::Object ? br->find("args") : nullptr;
@@ -134,7 +162,7 @@ void Dataset::buildHoldout(double frac) {
 			long n = static_cast<long>(src->at("frames").asNumber());
 			if (num(*args, "sweep_dur") != 0) n = std::min(n, static_cast<long>(sr * num(*args, "sweep_dur")));
 			r1 = std::min(r0 + n, sigLen);
-		} else {
+		} else if (!isStatic) {
 			std::fprintf(stderr, "  WARNING: dataset has no build_recipe, so holdout blocks span the WHOLE recording "
 			                     "and may include chirps; pass --holdout-frac 0 to disable.\n");
 		}
@@ -142,7 +170,8 @@ void Dataset::buildHoldout(double frac) {
 		const long blk = static_cast<long>(sigLen * frac) / nb;
 		const long slice = (r1 - r0) / nb;
 		if (blk < crop_ || blk > slice)
-			throw std::runtime_error("--holdout-frac gives " + std::to_string(nb) + " blocks of " + std::to_string(blk) +
+			throw std::runtime_error((isStatic ? "a recording of " + std::to_string(sigLen) + " samples: " : std::string()) +
+			                         "--holdout-frac gives " + std::to_string(nb) + " blocks of " + std::to_string(blk) +
 			                         " samples, which must fit between crop_len " + std::to_string(crop_) + " and the " +
 			                         std::to_string(slice) + "-sample slices of the source-sweep region");
 		for (long i = 0; i < nb; i++) {
@@ -188,7 +217,8 @@ void Dataset::fill(Batch& b, int e, long combo, long start) const {
 		std::copy(input.begin(), input.begin() + sigLen, a);
 		std::copy(out, out + sigLen, t);
 	}
-	std::copy(knobs(combo), knobs(combo) + numParams(), &b.knobs[static_cast<size_t>(e) * numParams()]);
+	if (numParams() > 0)
+		std::copy(knobs(combo), knobs(combo) + numParams(), &b.knobs[static_cast<size_t>(e) * numParams()]);
 }
 
 long FixedWindows::start(long combo, int pass) {

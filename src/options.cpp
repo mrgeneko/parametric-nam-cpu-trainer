@@ -145,6 +145,10 @@ Options parseOptions(const std::vector<std::string>& args) {
 			if (!seen) o.knobBoost.emplace_back(name, m);
 		}
 	};
+	valued["--progress"] = [&o](const std::string& v) {
+		if (v != "json" && v != "text") throw std::runtime_error("--progress " + v + ": use json or text");
+		o.progressJson = v == "json";
+	};
 	flags["--static"] = [&] { o.staticMode = true; };
 	flags["--per-tier-clip"] = [&] { o.perTierClip = true; };
 	flags["--skip-nonfinite-grad"] = [&] { o.skipNonfiniteGrad = true; };
@@ -294,6 +298,8 @@ std::string usageText() {
 	       "             static defaults: --lr 4e-3 --film-lr-mult 1 --pre-emph 0 --head-scale 0.01 (0 = learned scale)\n"
 	       "  --head-scale X   constant output scale; --lr-gamma G   exponential lr decay per epoch instead of cosine\n"
 	       "Own:\n"
+	       "  --progress json   also write progress to stdout, one JSON object per line\n"
+	       "  to stop early: touch CHECKPOINT_DIR/STOP, Ctrl-C or SIGTERM (finishes the epoch, keeps the best; twice kills)\n"
 	       "  --threads N   worker threads (default: all logical CPUs)\n";
 }
 

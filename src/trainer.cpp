@@ -70,6 +70,21 @@ std::string chainMismatch(const Json& a, const Json& b) {
 	return "";
 }
 
+// --progress json: one object per line on stdout, flushed; a non-finite number is written as null
+Json num(double v) { return std::isfinite(v) ? Json(v) : Json(); }
+
+Json nums(const std::vector<double>& v) {
+	Json a = Json::array();
+	for (double x : v) a.push(num(x));
+	return a;
+}
+
+Json event(const char* name) {
+	Json j = Json::object();
+	j.set("event", name);
+	return j;
+}
+
 struct Run {
 	Options opt;
 	std::unique_ptr<Dataset> ds;
@@ -98,6 +113,12 @@ struct Run {
 		std::vector<Spectral> spectral;
 	} snapshot;
 	Json captureChain;
+
+	void emit(const Json& j) const {
+		if (!opt.progressJson) return;
+		std::printf("%s\n", j.dump().c_str());
+		std::fflush(stdout);
+	}
 
 	// the weights the model runs on (spectral norm applied)
 	Weights effective() const {
@@ -168,6 +189,7 @@ struct Run {
 			if ((step + 1) % 10 == 0) {
 				std::fprintf(stderr, "  [%3ld/%ld] step %ld/%ld  loss=%.6f\n", epoch, opt.epochs, step + 1, steps,
 				             window / (step + 1 - windowStart));
+				emit(event("step").set("epoch", epoch).set("step", step + 1).set("loss", num(window / (step + 1 - windowStart))));
 				window = 0;
 				windowStart = step + 1;
 			}
@@ -471,6 +493,13 @@ int train(Options options) {
 	else
 		std::fprintf(stderr, "\nTraining %ld epochs ...\n", opt.epochs);
 
+	{
+		Json widths = Json::array();
+		for (int w : opt.widths) widths.push(Json(w));
+		run.emit(event("start").set("static", Json(opt.staticMode)).set("epochs", openEnded ? Json() : Json(opt.epochs))
+		             .set("start_epoch", startEpoch).set("steps_per_epoch", opt.stepsPerEpoch).set("widths", widths));
+	}
+
 	std::ofstream log;
 	if (!logCsv.empty()) {
 		std::error_code ec;
@@ -486,7 +515,7 @@ int train(Options options) {
 
 	const auto t0 = std::chrono::steady_clock::now();
 	long epoch = startEpoch - 1, completed = 0, staleCycles = 0, staleEpochs = 0;
-	bool cycleImproved = false, autoStop = false;
+	bool cycleImproved = false, autoStop = false, stopped = false;
 	while (true) {
 		epoch++;
 		if (!openEnded && epoch > opt.epochs) break;
@@ -554,6 +583,15 @@ int train(Options options) {
 		}
 		if (!opt.checkpointDir.empty()) saveCheckpoint(run.inCkptDir("latest.ckpt"), run.checkpoint(epoch));
 		completed++;
+		if (opt.progressJson) {
+			Json fresh = Json::array();
+			for (int i = 0; i < nt; i++) fresh.push(Json(static_cast<bool>(isNew[i])));
+			run.emit(event("epoch").set("epoch", epoch).set("epochs", openEnded ? Json() : Json(opt.epochs))
+			             .set("train_loss", num(trainLoss)).set("val_loss", num(valLoss)).set("esr", nums(esr))
+			             .set("best_esr", nums(run.bestEsr)).set("new_best", fresh).set("lr", num(lrNow))
+			             .set("elapsed_s", num(elapsed))
+			             .set("eta_s", openEnded ? Json() : num(elapsed / completed * (opt.epochs - epoch))));
+		}
 
 		const bool cycleEnded = openEnded && run.sched.tCur == 0;
 		if (cycleEnded && opt.restartDecay != 1.0) {
@@ -585,7 +623,13 @@ int train(Options options) {
 			std::fprintf(stderr, "[stop] %ld consecutive epochs without a new best.\n", opt.staleEpochs);
 			autoStop = true;
 		}
-		if (openEnded && (autoStop || shouldStop(opt.checkpointDir))) break;
+		if (openEnded && autoStop) break;
+		if ((openEnded || epoch < opt.epochs) && shouldStop(opt.checkpointDir)) {
+			stopped = true;
+			if (!openEnded)
+				std::fprintf(stderr, "[stop] stopped after epoch %ld of %ld.\n", epoch, opt.epochs);
+			break;
+		}
 	}
 
 	const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -651,6 +695,8 @@ int train(Options options) {
 		std::fprintf(stderr, "    [%s] round-trip %s max_diff=%.2e\n", run.wlabel[i].c_str(), d <= (opt.staticMode ? 1e-4 : 1e-6) ? "OK" : "WARN", d);
 	}
 	std::fprintf(stderr, "\nDone. Model saved to %s\n", opt.output.c_str());
+	run.emit(event("done").set("output", opt.output).set("stopped", Json(stopped)).set("epoch", startEpoch - 1 + completed)
+	             .set("best_esr", nums(run.bestEsr)));
 	return 0;
 }
 

@@ -117,13 +117,27 @@ Dataset::Dataset(const std::string& dir, long cropLen, double holdoutFrac, bool 
 Dataset::Dataset(const std::string& dir, long cropLen, double holdoutFrac, long delay, StaticTag) : crop_(cropLen) {
 	namespace fs = std::filesystem;
 	const auto join = [&](const char* name) { return (fs::path(dir) / name).string(); };
+	if (!fs::is_directory(dir)) throw std::runtime_error("dataset folder not found: " + dir);
 	config = fs::exists(join("config.json")) ? Json::parse(readFile(join("config.json"))) : Json::object();
 	config.set("static", Json(true));
 	const std::string inPath = fs::exists(join("input.wav")) ? join("input.wav") : join("sweep.wav");
 	if (!fs::exists(inPath)) throw std::runtime_error(dir + ": input.wav (or sweep.wav) not found");
 	if (!fs::exists(join("target.wav"))) throw std::runtime_error(dir + ": target.wav not found");
-	input = readWav(inPath);
-	loaded_ = readWav(join("target.wav"));
+	// the exported model is labelled 48 kHz, so other rates would play wrong
+	const auto load = [](const std::string& path) {
+		int rate = 0;
+		std::vector<float> x = readWav(path, &rate);
+		if (rate != 48000)
+			throw std::runtime_error(path + " is " + std::to_string(rate) + " Hz; the recordings must be 48000 Hz");
+		return x;
+	};
+	input = load(inPath);
+	loaded_ = load(join("target.wav"));
+	const auto silent = [](const std::vector<float>& x) {
+		return std::all_of(x.begin(), x.end(), [](float v) { return std::fabs(v) < 1e-5f; });
+	};
+	if (silent(input)) throw std::runtime_error(inPath + " is silent");
+	if (silent(loaded_)) throw std::runtime_error(join("target.wav") + " is silent: check the render or recording");
 	// the target lags the input by `delay` samples: drop the input's tail or the target's head so they line up
 	if (delay > 0) {
 		if (static_cast<size_t>(delay) >= loaded_.size()) throw std::runtime_error("--static-delay is longer than the target");
@@ -136,6 +150,14 @@ Dataset::Dataset(const std::string& dir, long cropLen, double holdoutFrac, long 
 	outRows_ = 1;
 	outLen_ = loaded_.size();
 	nCombos_ = 1;
+	// validation takes HOLDOUT_BLOCKS pieces, each at least one crop long
+	if (holdoutFrac > 0 && static_cast<long>(signalLength() * holdoutFrac) / HOLDOUT_BLOCKS < crop_) {
+		const long need = static_cast<long>(std::ceil(static_cast<double>(crop_) * HOLDOUT_BLOCKS / holdoutFrac));
+		char text[200];
+		std::snprintf(text, sizeof text, "the recording is too short: %.1f s, and these settings need at least %.1f s",
+		              signalLength() / 48000.0, need / 48000.0);
+		throw std::runtime_error(text);
+	}
 	if (input.size() != loaded_.size())
 		std::fprintf(stderr, "  NOTE: input has %zu samples, target %zu; using the shorter\n", input.size(), loaded_.size());
 	buildHoldout(holdoutFrac, true);

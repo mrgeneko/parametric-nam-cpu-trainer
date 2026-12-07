@@ -202,6 +202,13 @@ long Dataset::drawTrainStart(NumpyRng& rng) const {
 	return gaps_[g].first + r - (g ? cum_[g - 1] : 0);
 }
 
+std::vector<long> Dataset::gridStarts() const {
+	std::vector<long> r;
+	for (const auto& g : gaps_)
+		for (long a = g.first; a + crop_ <= g.second; a += crop_) r.push_back(a);
+	return r;
+}
+
 void Dataset::fill(Batch& b, int e, long combo, long start) const {
 	const long sigLen = signalLength();
 	float* a = &b.audio[static_cast<size_t>(e) * crop_];
@@ -247,15 +254,33 @@ static long randomStart(const Dataset& ds, NumpyRng& numpy) {
 }
 
 std::vector<Crop> planTrainEpoch(const Dataset& ds, const std::vector<long>& trainIdx, long items, TorchRng& torch,
-                                 NumpyRng& numpy) {
+                                 NumpyRng& numpy, bool grid) {
 	// torch draws, per DataLoader iteration: the iterator's base seed, then the sampler's own seed
 	torch.randomInt64();
 	TorchRng sampler(static_cast<uint64_t>(torch.randomInt64()));
 	std::vector<Crop> plan(items);
+	if (grid) {
+		const auto starts = ds.gridStarts();
+		if (starts.empty()) throw std::runtime_error("--grid-sampling: no whole crop fits between the holdout blocks");
+		const auto perm = torch.randperm(static_cast<long>(starts.size()));
+		for (long i = 0; i < items; i++) plan[i] = {trainIdx[0] % ds.numCombos(), starts[perm[i % perm.size()]]};
+		return plan;
+	}
 	for (auto& c : plan) {
 		c.combo = trainIdx[sampler.below(static_cast<uint32_t>(trainIdx.size()))] % ds.numCombos();
 		c.start = randomStart(ds, numpy);
 	}
+	return plan;
+}
+
+std::vector<std::vector<Crop>> planHoldout(const Dataset& ds, long batch) {
+	std::vector<std::vector<Crop>> plan;
+	for (const auto& b : ds.holdoutBlocks())
+		for (long a = b.first; a + ds.cropLen() <= b.second; a += ds.cropLen()) {
+			if (plan.empty() || static_cast<long>(plan.back().size()) == batch) plan.emplace_back();
+			plan.back().push_back({0, a});
+		}
+	if (plan.empty()) throw std::runtime_error("--static: no whole crop fits in the held-out region");
 	return plan;
 }
 

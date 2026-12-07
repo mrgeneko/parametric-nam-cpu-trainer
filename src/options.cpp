@@ -150,6 +150,7 @@ Options parseOptions(const std::vector<std::string>& args) {
 	flags["--skip-nonfinite-grad"] = [&] { o.skipNonfiniteGrad = true; };
 	flags["--spectral-norm"] = [&] { o.spectralNorm = true; };
 	flags["--fixed-val-windows"] = [&] { o.fixedValWindows = true; };
+	flags["--grid-sampling"] = [&] { o.gridSampling = true; };
 	flags["--cycle-checkpoints"] = [&] { o.cycleCheckpoints = true; };
 	flags["--no-cycle-checkpoints"] = [&] { o.cycleCheckpoints = false; };
 	flags["--mmap"] = [&] { o.mmap = true; };
@@ -276,7 +277,7 @@ std::string usageText() {
 	       "  --steps-per-epoch N (50)  --lr (3e-4)   --film-lr-mult (5)       --clip-norm (1.0)\n"
 	       "  --restart-period (50)  --restart-mult (2)  --restart-max-period (1200)  --restart-decay (0.97)\n"
 	       "  --restart-lr-floor (1e-6)  --stale-cycles  --stale-epochs\n"
-	       "  --holdout-frac (0.1)  --val-split (0.05)  --val-passes (4)  --fixed-val-windows  --repeats\n"
+	       "  --holdout-frac (0.1)  --val-split (0.05)  --val-passes (4)  --fixed-val-windows  --grid-sampling (static: shuffled non-overlapping crops, as nam-full)  --repeats\n"
 	       "  --loss esr|mse  --pre-emph (0.85)  --esr-floor (0.05)  --mrstft-weight (0.1)  --seed (42)\n"
 	       "  --checkpoint-dir DIR  --resume CKPT  --log-csv PATH  --[no-]cycle-checkpoints\n"
 	       "  --[no-]mmap  --modeled-by NAME\n"

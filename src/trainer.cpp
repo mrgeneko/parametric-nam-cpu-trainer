@@ -138,7 +138,7 @@ struct Run {
 	double trainEpoch(long epoch) {
 		const long steps = opt.stepsPerEpoch;
 		const int B = static_cast<int>(opt.batchSize);
-		const auto plan = planTrainEpoch(*ds, trainIdx, steps * B, torch, numpy);
+		const auto plan = planTrainEpoch(*ds, trainIdx, steps * B, torch, numpy, opt.gridSampling);
 		std::vector<std::vector<float>> grad;
 		double total = 0, window = 0;
 		long windowStart = 0;
@@ -215,8 +215,12 @@ struct Run {
 
 	// param_train.validate: mean over batches and passes
 	std::pair<double, std::vector<double>> validate() {
-		const auto plan = planValidation(*ds, valIdx, opt.batchSize, opt.valPasses,
-		                                 fixedWindows() ? windows.get() : nullptr, torch, numpy);
+		// static: every crop of the held-out region, scored as one ratio (a few drawn windows can all be silent)
+		const auto plan = opt.staticMode ? planHoldout(*ds, opt.batchSize)
+		                                 : planValidation(*ds, valIdx, opt.batchSize, opt.valPasses,
+		                                                  fixedWindows() ? windows.get() : nullptr, torch, numpy);
+		double energy = 0;
+		std::vector<double> num(nt, 0);
 		double total = 0;
 		std::vector<double> esr(nt, 0);
 		const Weights w = effective();
@@ -225,9 +229,11 @@ struct Run {
 			for (int i = 0; i < nt; i++) {
 				total += r.loss[i];
 				esr[i] += r.esr[i];
+				num[i] += r.num[i];
 			}
+			energy += r.energy;
 		}
-		for (auto& e : esr) e /= plan.size();
+		for (int i = 0; i < nt; i++) esr[i] = opt.staticMode ? num[i] / (energy + 1e-12) : esr[i] / plan.size();
 		return {total / plan.size(), esr};
 	}
 

@@ -27,6 +27,8 @@ struct Batch {
 struct EvalResult {
 	std::vector<double> loss; // per tier: batch loss
 	std::vector<double> esr;  // per tier: mean per-example ESR (no pre-emphasis)
+	std::vector<double> num;  // per tier: summed squared error of the batch
+	double energy = 0;        // summed target energy of the batch
 };
 
 class Engine {

@@ -38,6 +38,8 @@ public:
 	long signalLength() const;          // usable samples: min(input, output row)
 	const std::vector<std::pair<long, long>>& holdoutBlocks() const { return holdout_; }
 	long drawTrainStart(NumpyRng& rng) const;
+	// non-overlapping crop starts tiling each gap between holdout blocks from its first sample (the official trainer's segments)
+	std::vector<long> gridStarts() const;
 	// copy one crop into slot e of the batch (zero-padded if the signal is shorter than the crop)
 	void fill(Batch& b, int e, long combo, long start) const;
 
@@ -67,11 +69,14 @@ private:
 struct Crop { long combo, start; };
 // The crops of one training epoch (param_train's RandomSampler with replacement, then a crop draw per item), in order.
 std::vector<Crop> planTrainEpoch(const Dataset& ds, const std::vector<long>& trainIdx, long items, TorchRng& torch,
-                                 NumpyRng& numpy);
+                                 NumpyRng& numpy, bool grid = false);
 // One validation: `passes` passes over valIdx in batches; the partial batch is dropped unless it is the only one.
 // With `windows` null the crops are drawn afresh from the numpy stream.
 std::vector<std::vector<Crop>> planValidation(const Dataset& ds, const std::vector<long>& valIdx, long batch,
                                               long passes, FixedWindows* windows, TorchRng& torch, NumpyRng& numpy);
+
+// Static validation: the non-overlapping crops of every holdout block, in batches (the last may be partial).
+std::vector<std::vector<Crop>> planHoldout(const Dataset& ds, long batch);
 
 struct Split { std::vector<long> train, val; };
 // indices over [0, nSamples); index % nGroups is the knob combo

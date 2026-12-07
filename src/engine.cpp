@@ -127,7 +127,7 @@ EvalResult Engine::evaluate(const std::vector<std::vector<float>>& w, const Batc
 	for (const auto& t : targets) rawMean += t.rawEnergy;
 	rawMean /= b.B;
 	const int NT = static_cast<int>(lo_.size()), P = lo_[0].P;
-	std::vector<double> loss(static_cast<size_t>(NT) * b.B, 0), esr(loss);
+	std::vector<double> loss(static_cast<size_t>(NT) * b.B, 0), esr(loss), sse(loss);
 	parallel(static_cast<long>(NT) * b.B, [&](Worker& wk, long task) {
 		const int i = static_cast<int>(task / b.B);
 		const long e = task % b.B;
@@ -141,12 +141,16 @@ EvalResult Engine::evaluate(const std::vector<std::vector<float>>& w, const Batc
 		}
 		const double den = std::max(targets[e].rawEnergy, static_cast<double>(cfg.floor) * rawMean + 1e-12);
 		esr[task] = num / den;
+		sse[task] = num;
 	});
 	EvalResult r;
 	r.loss.assign(NT, 0);
 	r.esr.assign(NT, 0);
+	r.num.assign(NT, 0);
+	for (const auto& t : targets) r.energy += t.rawEnergy;
 	for (int i = 0; i < NT; i++)
 		for (int e = 0; e < b.B; e++) {
+			r.num[i] += sse[static_cast<size_t>(i) * b.B + e];
 			r.loss[i] += loss[static_cast<size_t>(i) * b.B + e];
 			r.esr[i] += esr[static_cast<size_t>(i) * b.B + e] / b.B;
 		}

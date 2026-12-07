@@ -8,23 +8,37 @@
 #include "options.h"
 #include "trainer.h"
 
-static void onSignal(int) { pnam::requestStop(); }
+#include "json.h"
+
+// the first signal asks for a stop after the current epoch; a second one ends the process
+static void onSignal(int sig) {
+	pnam::requestStop();
+	std::signal(sig, SIG_DFL);
+}
 
 int main(int argc, char** argv) {
+	bool json = false; // read before parsing, so that option errors are reported the same way
+	for (int i = 1; i < argc; i++) {
+		const std::string a = argv[i];
+		json |= a == "--progress=json" || (a == "--progress" && i + 1 < argc && std::string(argv[i + 1]) == "json");
+	}
 	try {
 		const pnam::Options opt = pnam::parseOptions(std::vector<std::string>(argv + 1, argv + argc));
 		if (opt.help) {
 			std::fputs(pnam::usageText().c_str(), stdout);
 			return 0;
 		}
-		// param_train installs these for open-ended runs only
-		if (opt.epochs == 0) {
-			std::signal(SIGINT, onSignal);
-			std::signal(SIGTERM, onSignal);
-		}
+		// param_train installs these for open-ended runs only; here every run can be stopped and keeps its best
+		std::signal(SIGINT, onSignal);
+		std::signal(SIGTERM, onSignal);
 		return pnam::train(opt);
 	} catch (const std::exception& e) {
 		std::fprintf(stderr, "error: %s\n", e.what());
+		if (json) {
+			pnam::Json j = pnam::Json::object();
+			j.set("event", "error").set("message", std::string(e.what()));
+			std::printf("%s\n", j.dump().c_str());
+		}
 		return 1;
 	}
 }

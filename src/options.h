@@ -23,6 +23,7 @@ struct Options {
 	double holdoutFrac = 0.1, valSplit = 0.05, restartLrFloor = 1e-6;
 	bool fixedValWindows = false;
 	bool gridSampling = false;
+	bool progressJson = false; // --progress json: one JSON object per line on stdout
 	long valPasses = 4;
 	std::string loss = "esr";
 	double preEmph = 0.85, esrFloor = 0.05, mrstftWeight = 0.1;

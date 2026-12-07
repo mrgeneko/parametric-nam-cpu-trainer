@@ -34,15 +34,29 @@ Little-endian hosts only.
     build/pnam-train --dataset path/to/dataset --output model.param.nam --checkpoint-dir ck \
         --epochs 0 --batch-size 64 --crop-len 48000
 
-Options have param_train.py's names and defaults (`--help` lists them). `--threads N` (default: all logical CPUs) is
-the one addition; the result does not depend on it. The best count depends on the machine, especially one with
-efficiency cores, so try a few. The epoch line on the console ends with the training time per step. Stop an open-ended run with
-`touch ck/STOP`, Ctrl-C or SIGTERM; it finishes the epoch.
+Options have param_train.py's names and defaults (`--help` lists them). Of the additions, `--threads N` (default: all
+logical CPUs) does not change the result. The best count depends on the machine, especially one with
+efficiency cores, so try a few. The epoch line on the console ends with the training time per step. Stop any run with
+`touch ck/STOP`, Ctrl-C or SIGTERM: it finishes the epoch and exports the best weights. A second signal ends the process
+at once. A stopped fixed-length run resumes with the same `--epochs`.
 
 Written during training: `model.best_full.param.nam`, `model.best_lite.param.nam`, `model.optimal.param.nam`; at the
 end `model.param.nam` (each width's best-epoch weights). In the checkpoint directory: `metrics.csv`, `latest.ckpt`,
 `best.ckpt`, `best_lite.ckpt`, `cycle_<epoch>.ckpt`. With more than two widths there are also `best_w<N>` files for the
 middle ones. Resume with the same options plus `--resume ck/latest.ckpt`.
+
+### Progress for other programs
+
+`--progress json` writes one JSON object per line to stdout; the text for people stays on stderr. Non-finite numbers are
+`null`, and per-width lists are in `--widths` order.
+
+| `event` | Fields |
+|---|---|
+| `start` | `static`, `epochs` (`null` if open-ended), `start_epoch`, `steps_per_epoch`, `widths` |
+| `step` (every 10 steps) | `epoch`, `step`, `loss` |
+| `epoch` | `epoch`, `epochs`, `train_loss`, `val_loss`, `esr`, `best_esr`, `new_best`, `lr`, `elapsed_s`, `eta_s` |
+| `done` | `output`, `stopped`, `epoch`, `best_esr` |
+| `error` (exit code 1) | `message` |
 
 After training it prints, as param_train does, the parameter sensitivity of every width, the per-combination ESR
 (summary on the console, `per_combo_esr_w<N>.csv` in the checkpoint directory) and an export round-trip check.

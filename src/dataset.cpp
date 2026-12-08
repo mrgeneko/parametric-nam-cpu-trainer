@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "dataset.h"
+#include "model.h"
 
 #include <algorithm>
 #include <cmath>
@@ -115,6 +116,7 @@ Dataset::Dataset(const std::string& dir, long cropLen, double holdoutFrac, bool 
 }
 
 Dataset::Dataset(const std::string& dir, long cropLen, double holdoutFrac, long delay, StaticTag) : crop_(cropLen) {
+	lead_ = historyLength();
 	namespace fs = std::filesystem;
 	const auto join = [&](const char* name) { return (fs::path(dir) / name).string(); };
 	if (!fs::is_directory(dir)) throw std::runtime_error("dataset folder not found: " + dir);
@@ -233,15 +235,18 @@ std::vector<long> Dataset::gridStarts() const {
 
 void Dataset::fill(Batch& b, int e, long combo, long start) const {
 	const long sigLen = signalLength();
-	float* a = &b.audio[static_cast<size_t>(e) * crop_];
+	float* a = &b.audio[static_cast<size_t>(e) * (lead_ + crop_) + lead_];
 	float* t = &b.target[static_cast<size_t>(e) * crop_];
 	const float* out = output(combo);
 	if (sigLen > crop_) {
 		start = std::min(start, sigLen - crop_);
 		std::copy(input.begin() + start, input.begin() + start + crop_, a);
 		std::copy(out + start, out + start + crop_, t);
+		const long have = std::min(start, lead_); // before the recording there is silence
+		std::fill(a - lead_, a - have, 0.f);
+		std::copy(input.begin() + start - have, input.begin() + start, a - have);
 	} else {
-		std::fill(a, a + crop_, 0.f);
+		std::fill(a - lead_, a + crop_, 0.f);
 		std::fill(t, t + crop_, 0.f);
 		std::copy(input.begin(), input.begin() + sigLen, a);
 		std::copy(out, out + sigLen, t);

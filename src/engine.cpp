@@ -95,16 +95,18 @@ double Engine::step(const std::vector<std::vector<float>>& w, const Batch& b, co
 		const long e = task % b.B;
 		const size_t slot = static_cast<size_t>(i) * b.B + e;
 		g[slot].assign(lo_[i].total, 0.f);
+		const long N = b.lead + b.T;
 		if (!frozen.empty() && frozen[i]) {
-			std::vector<float> y(b.T);
-			tier(wk, i, b.T).forward(w[i].data(), &b.audio[e * b.T], &b.knobs[e * P], y.data());
-			loss[slot] = wk.loss.eval(cfg, y.data(), b.T, targets[e], me, b.B, nullptr);
+			std::vector<float> y(N);
+			tier(wk, i, N).forward(w[i].data(), b.input(e), &b.knobs[e * P], y.data());
+			loss[slot] = wk.loss.eval(cfg, y.data() + b.lead, b.T, targets[e], me, b.B, nullptr);
 			return;
 		}
 		LossFn fn = [&](const float* y, float* dy) {
-			return wk.loss.eval(cfg, y, b.T, targets[e], me, b.B, dy);
+			std::fill(dy, dy + b.lead, 0.f);
+			return wk.loss.eval(cfg, y + b.lead, b.T, targets[e], me, b.B, dy + b.lead);
 		};
-		loss[slot] = tier(wk, i, b.T).step(w[i].data(), &b.audio[e * b.T], &b.knobs[e * P], fn, g[slot].data(),
+		loss[slot] = tier(wk, i, N).step(w[i].data(), b.input(e), &b.knobs[e * P], fn, g[slot].data(),
 		                                   nullptr);
 	});
 	grad.resize(NT);
@@ -131,9 +133,10 @@ EvalResult Engine::evaluate(const std::vector<std::vector<float>>& w, const Batc
 	parallel(static_cast<long>(NT) * b.B, [&](Worker& wk, long task) {
 		const int i = static_cast<int>(task / b.B);
 		const long e = task % b.B;
-		std::vector<float> y(b.T);
-		tier(wk, i, b.T).forward(w[i].data(), &b.audio[e * b.T], &b.knobs[e * P], y.data());
-		loss[task] = wk.loss.eval(cfg, y.data(), b.T, targets[e], me, b.B, nullptr);
+		std::vector<float> all(b.lead + b.T);
+		tier(wk, i, b.lead + b.T).forward(w[i].data(), b.input(e), &b.knobs[e * P], all.data());
+		const float* y = all.data() + b.lead;
+		loss[task] = wk.loss.eval(cfg, y, b.T, targets[e], me, b.B, nullptr);
 		double num = 0;
 		for (long t = 0; t < b.T; t++) {
 			const double d = static_cast<double>(y[t]) - targets[e].raw[t];
@@ -161,7 +164,9 @@ void Engine::forward(int i, const std::vector<float>& w, const Batch& b, std::ve
 	const int P = lo_[i].P;
 	out.resize(static_cast<size_t>(b.B) * b.T);
 	parallel(b.B, [&](Worker& wk, long e) {
-		tier(wk, i, b.T).forward(w.data(), &b.audio[e * b.T], &b.knobs[e * P], &out[e * b.T]);
+		std::vector<float> all(b.lead + b.T);
+		tier(wk, i, b.lead + b.T).forward(w.data(), b.input(e), &b.knobs[e * P], all.data());
+		std::copy(all.begin() + b.lead, all.end(), &out[e * b.T]);
 	});
 }
 

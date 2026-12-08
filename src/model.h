@@ -27,7 +27,7 @@ struct Layout {
 	float gammaBound = 0, betaBound = 0, actBound = 0;
 	size_t enc1 = 0, enc1b = 0, enc2 = 0, enc2b = 0; // knob encoder: two Linears, first in the export order
 	size_t rech = 0, head = 0, total = 0;
-	struct Layer { size_t conv, convb, mix, l1, l1b, film, filmb; } l[NL];
+	struct Layer { size_t conv = 0, convb = 0, mix = 0, l1 = 0, l1b = 0, film = 0, filmb = 0; } l[NL];
 	Layout() = default;
 	Layout(int channels, int numParams, int condHidden = 0, float gammaBound = 0, float betaBound = 0, float actBound = 0);
 	// [offset, size) of each tensor, export order

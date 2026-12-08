@@ -10,8 +10,8 @@ template <int C, bool PADDED> class TierImpl final : public Tier {
 	struct Layer {
 		// weights in kernel layout: wf[k][j][i], wt[k][i][j] (tap order reversed); gradients in wf layout
 		std::vector<float> wf, wt, gwf, l1f, l1t, gl1, x, hpre, dh;
-		float mix[C], gmix[C], bias[C], gbias[C], l1b[C], gl1b[C], gamma[C], beta[C], dg[C], db[C];
-		float gfac[C], bfac[C]; // d(bounded gamma)/d(raw), d(bounded beta)/d(raw)
+		float mix[C]{}, gmix[C]{}, bias[C]{}, gbias[C]{}, l1b[C]{}, gl1b[C]{}, gamma[C]{}, beta[C]{}, dg[C]{}, db[C]{};
+		float gfac[C]{}, bfac[C]{}; // d(bounded gamma)/d(raw), d(bounded beta)/d(raw)
 	};
 
 public:
@@ -84,7 +84,7 @@ private:
 		if constexpr (PADDED) return lo.C;
 		else return C;
 	}
-	float rech[C], grech[C];
+	float rech[C]{}, grech[C]{};
 	std::vector<float> hw, ghw;
 	std::vector<float> cond, dcond, hidden; // [knobs, encoder output], and the encoder's first layer
 	float hbias = 0, ghbias = 0, headScale = 1, gscale = 0;

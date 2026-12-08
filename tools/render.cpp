@@ -29,9 +29,12 @@ int main(int argc, char** argv) {
 			const std::string a = argv[i];
 			if (i + 1 >= argc) throw std::runtime_error(a + " needs a value");
 			if (a == "--tier") {
+				char* end = nullptr;
+				const long width = std::strtol(argv[i + 1], &end, 10);
+				if (end == argv[i + 1] || *end) throw std::runtime_error("--tier needs a channel width");
 				tier = -1;
 				for (size_t t = 0; t < m.layouts.size(); t++)
-					if (m.layouts[t].C == std::atoi(argv[i + 1])) tier = static_cast<int>(t);
+					if (m.layouts[t].C == width) tier = static_cast<int>(t);
 				if (tier < 0) throw std::runtime_error("no such tier in this file");
 			} else if (a == "--params") {
 				std::stringstream s(argv[i + 1]);

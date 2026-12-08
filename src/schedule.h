@@ -28,9 +28,9 @@ struct Schedule {
 	void applyLr(AdamW& opt);
 };
 
-struct CapResult { long value; std::string notice, error; };
+struct CapResult { long value = 0; std::string notice, error; };
 CapResult resolveRestartMaxPeriod(bool given, long requested, long restartPeriod, long restartMult);
-struct StaleResult { long cycles, epochs; std::string notice; };
+struct StaleResult { long cycles = 0, epochs = 0; std::string notice; };
 StaleResult resolveStaleRules(bool cyclesGiven, long cycles, bool epochsGiven, long epochs, long maxPeriod);
 
 } // namespace pnam

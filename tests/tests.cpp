@@ -26,6 +26,7 @@
 #include <unistd.h>
 #endif
 
+#include "align.h"
 #include "audio_io.h"
 #include "checkpoint.h"
 #include "dataset.h"
@@ -749,6 +750,30 @@ static void testFeatureRuns() {
 	}
 }
 
+static void testAlign() {
+	uint32_t seed = 7;
+	const auto noise = [&](size_t n) {
+		std::vector<float> v(n);
+		for (auto& s : v) s = static_cast<float>((seed = seed * 1664525u + 1013904223u) >> 8) / 8388608.f - 1.f;
+		return v;
+	};
+	const std::vector<float> x = noise(200000);
+	// a distorting device with a low-pass after it
+	std::vector<float> y(x.size());
+	float state = 0;
+	for (size_t i = 0; i < x.size(); i++) y[i] = state += 0.3f * (std::tanh(5 * x[i]) - state);
+	for (long d : {0L, 700L, -700L, 9000L}) {
+		std::vector<float> z = y;
+		if (d > 0) z.insert(z.begin(), static_cast<size_t>(d), 0.f);
+		else z.erase(z.begin(), z.begin() - d);
+		const auto lag = estimateLag(x, z);
+		check(lag && std::labs(*lag - d) <= 1, "lag of " + std::to_string(d) + " found",
+		      lag ? static_cast<double>(*lag) : 0, static_cast<double>(d));
+	}
+	check(!estimateLag(x, noise(x.size())), "no lag for unrelated signals", 0, 0);
+	check(!estimateLag(noise(1000), noise(1000)), "no lag for a very short signal", 0, 0);
+}
+
 int main(int argc, char** argv) {
 	if (argc < 5) {
 		std::fprintf(stderr, "usage: pnam-tests GROUP FIXTURES TOY_TOOL WORK\n");
@@ -762,7 +787,8 @@ int main(int argc, char** argv) {
 	    {"model", testModel}, {"loss", testLoss},           {"init", testInit},     {"rng", testRng},
 	    {"features", testFeatures}, {"reports", testReports}, {"feature_runs", testFeatureRuns},
 	    {"optim", testOptim}, {"schedule", testSchedule},   {"sampling", testSampling},
-	    {"export", testExport}, {"runs", testRuns},         {"resume", testResume}, {"options", testOptions}};
+	    {"export", testExport}, {"runs", testRuns},         {"resume", testResume}, {"options", testOptions},
+	    {"align", testAlign}};
 	try {
 		const auto g = groups.find(group);
 		if (g == groups.end()) throw std::runtime_error("unknown group " + group);

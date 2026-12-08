@@ -5,10 +5,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <stdexcept>
 
+#include "align.h"
 #include "audio_io.h"
 
 namespace pnam {
@@ -148,6 +150,10 @@ Dataset::Dataset(const std::string& dir, long cropLen, double holdoutFrac, long 
 		if (static_cast<size_t>(-delay) >= input.size()) throw std::runtime_error("--static-delay is longer than the input");
 		input.erase(input.begin(), input.begin() - delay);
 	}
+	// Only a warning: a microphone or a filter can delay a response for real. A few samples are normal and learnable.
+	if (const auto lag = estimateLag(input, loaded_); lag && (*lag < -8 || *lag > 32))
+		std::fprintf(stderr, "  WARNING: the target appears to %s the input by about %ld samples%s; try --static-delay %ld\n",
+		             *lag < 0 ? "LEAD" : "lag", std::labs(*lag), delay ? " after --static-delay" : "", delay + *lag);
 	outputs_ = loaded_.data();
 	outRows_ = 1;
 	outLen_ = loaded_.size();

@@ -9,6 +9,7 @@
 #include "trainer.h"
 
 #include "json.h"
+#include "pnam_version.h"
 
 // the first signal asks for a stop after the current epoch; a second one ends the process
 static void onSignal(int sig) {
@@ -23,6 +24,10 @@ int main(int argc, char** argv) {
 		return 1;
 	}
 #endif
+	if (argc == 2 && std::string(argv[1]) == "--version") {
+		std::puts("pnam-train " PNAM_VERSION);
+		return 0;
+	}
 	bool json = false; // read before parsing, so that option errors are reported the same way
 	for (int i = 1; i < argc; i++) {
 		const std::string a = argv[i];

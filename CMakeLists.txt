@@ -44,7 +44,7 @@ if(UNIX)
 endif()
 
 add_library(pnam STATIC
-  src/audio_io.cpp src/checkpoint.cpp src/dataset.cpp src/engine.cpp src/export.cpp src/init.cpp src/json.cpp
+  src/align.cpp src/audio_io.cpp src/checkpoint.cpp src/dataset.cpp src/engine.cpp src/export.cpp src/init.cpp src/json.cpp
   src/guard.cpp src/loss.cpp src/mapped_file.cpp src/model.cpp src/optim.cpp src/options.cpp src/report.cpp src/rng.cpp
   src/schedule.cpp src/spectral.cpp src/trainer.cpp)
 target_include_directories(pnam PUBLIC src)
@@ -53,10 +53,18 @@ target_compile_options(pnam PUBLIC ${SIMD_FLAGS} PRIVATE -Wall -Wextra -Wno-unkn
 set_source_files_properties(src/model.cpp src/loss.cpp PROPERTIES COMPILE_OPTIONS "-O3;-ffast-math")
 target_link_libraries(pnam PUBLIC pffft Threads::Threads)
 
+add_custom_target(pnam-version
+  BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/generated/pnam_version.h
+  COMMAND ${CMAKE_COMMAND} -DSOURCE=${CMAKE_CURRENT_SOURCE_DIR} -DVERSION=${PROJECT_VERSION}
+          -DOUT=${CMAKE_CURRENT_BINARY_DIR}/generated/pnam_version.h -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/version.cmake
+  VERBATIM)
 add_executable(pnam-train src/main.cpp)
-target_link_libraries(pnam-train PRIVATE pnam)
 add_executable(pnam-render tools/render.cpp)
-target_link_libraries(pnam-render PRIVATE pnam)
+foreach(exe pnam-train pnam-render)
+  target_link_libraries(${exe} PRIVATE pnam)
+  target_include_directories(${exe} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
+  add_dependencies(${exe} pnam-version)
+endforeach()
 add_executable(pnam-toy-dataset tools/toy_dataset.cpp)
 target_link_libraries(pnam-toy-dataset PRIVATE pnam)
 
@@ -64,7 +72,7 @@ include(CTest)
 if(BUILD_TESTING)
   add_executable(pnam-tests tests/tests.cpp)
   target_link_libraries(pnam-tests PRIVATE pnam)
-  foreach(group model loss init rng features reports feature_runs optim schedule sampling export runs resume options)
+  foreach(group model loss init rng features reports feature_runs optim schedule sampling export runs resume options align)
     add_test(NAME ${group} COMMAND pnam-tests ${group} ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures
              $<TARGET_FILE:pnam-toy-dataset> ${CMAKE_CURRENT_BINARY_DIR}/test_work_${group})
   endforeach()

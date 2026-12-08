@@ -15,6 +15,10 @@ endif()
 # SIMD is chosen at build time.
 option(PNAM_NATIVE "Tune for the build machine (-march/-mcpu=native)" ON)
 option(PNAM_AVX512 "x86-64: use 16-wide AVX-512 kernels" OFF)
+option(PNAM_STATIC "Link the runtime libraries into the binaries, for distribution (Linux, Windows)" OFF)
+if(PNAM_STATIC AND NOT APPLE)
+  add_link_options(-static)
+endif()
 
 set(SIMD_FLAGS "")
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64" OR CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64")

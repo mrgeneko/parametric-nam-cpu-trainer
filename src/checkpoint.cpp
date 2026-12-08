@@ -29,6 +29,7 @@ void saveCheckpoint(const std::string& path, const Checkpoint& c) {
 	for (double e : c.bestEsr) best.push(Json(e));
 	for (const auto& s : c.bestState) has.push(Json(!s.empty()));
 	h.set("widths", widths).set("best_esr", best).set("has_best_state", has).set("cond_hidden", c.condHidden);
+	h.set("gamma_bound", c.gammaBound).set("beta_bound", c.betaBound).set("act_bound", c.actBound);
 	Json sizes = Json::array();
 	for (const auto& s : c.spectral) sizes.push(Json(static_cast<long>(s.size())));
 	h.set("spectral_sizes", sizes);
@@ -71,6 +72,9 @@ Checkpoint loadCheckpoint(const std::string& path) {
 	c.epoch = static_cast<long>(h.at("epoch").asNumber());
 	c.numParams = static_cast<int>(h.at("num_params").asNumber());
 	if (const Json* j = h.find("cond_hidden")) c.condHidden = static_cast<int>(j->asNumber());
+	if (const Json* j = h.find("gamma_bound")) c.gammaBound = j->asNumber();
+	if (const Json* j = h.find("beta_bound")) c.betaBound = j->asNumber();
+	if (const Json* j = h.find("act_bound")) c.actBound = j->asNumber();
 	std::vector<Layout> lo;
 	for (const auto& w : h.at("widths").items) {
 		c.widths.push_back(static_cast<int>(w.asNumber()));

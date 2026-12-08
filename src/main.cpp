@@ -17,6 +17,12 @@ static void onSignal(int sig) {
 }
 
 int main(int argc, char** argv) {
+#if defined(__x86_64__) || defined(_M_X64)
+	if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma")) {
+		std::fputs("error: this build needs a processor with AVX2 and FMA (about 2014 or newer)\n", stderr);
+		return 1;
+	}
+#endif
 	bool json = false; // read before parsing, so that option errors are reported the same way
 	for (int i = 1; i < argc; i++) {
 		const std::string a = argv[i];

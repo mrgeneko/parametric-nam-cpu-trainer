@@ -9,6 +9,11 @@ and the same end-of-run reports.
 
 Status: early. See "Not implemented" and "Differences" below.
 
+## Download
+
+Release builds are made by `.github/workflows/build.yml` for Linux x86-64, macOS arm64 (13 or later) and Windows
+x86-64. The x86-64 builds need AVX2 and FMA. A tag `v*` collects them into a draft release.
+
 ## Build
 
 CMake 3.20+ and a C++20 compiler with GCC vector extensions (GCC 12+, Clang, Apple Clang).

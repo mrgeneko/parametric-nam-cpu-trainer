@@ -7,6 +7,8 @@ It reads the same dataset folder (`sweep.wav`, `outputs.npy`, `params.csv`, `con
 `.param.nam` files (every width of `--widths`, default 4 and 8, in one SlimmableContainer), the same `metrics.csv`
 and the same end-of-run reports.
 
+It also trains ordinary static NAM models (one amp or pedal at one setting); see "Static models" below.
+
 Status: early. See "Not implemented" and "Differences" below.
 
 ## Download
@@ -30,9 +32,10 @@ SIMD is selected **at build time**, not at run time:
 | `-DPNAM_NATIVE=OFF` | x86-64: `-mavx2 -mfma` (AVX2 and FMA are required); arm64: baseline NEON. |
 | `-DPNAM_AVX512=ON` | x86-64: 16-wide AVX-512 kernels. Not yet tested. |
 
-Platforms: macOS arm64 (NEON) and Linux x86-64 (AVX2, GCC 15, both `PNAM_NATIVE` settings) are tested. Windows has
-**not** been built yet. On Windows use MinGW GCC or the clang++ driver; MSVC is rejected (no vector extensions).
-Little-endian hosts only.
+Platforms: macOS arm64 (NEON), Linux x86-64 (AVX2) and Windows x86-64 pass the tests. On Windows build with Clang
+(MSYS2 CLANG64, as the workflow does): MinGW GCC can misalign AVX values on the stack, and MSVC is rejected (no vector
+extensions). Windows has only been run by the automated tests, and paths with non-ASCII characters are untested there.
+Little-endian hosts only. `-DPNAM_STATIC=ON` links the runtime into the binaries (Linux, Windows).
 
 ## Use
 
@@ -49,6 +52,21 @@ Written during training: `model.best_full.param.nam`, `model.best_lite.param.nam
 end `model.param.nam` (each width's best-epoch weights). In the checkpoint directory: `metrics.csv`, `latest.ckpt`,
 `best.ckpt`, `best_lite.ckpt`, `cycle_<epoch>.ckpt`. With more than two widths there are also `best_w<N>` files for the
 middle ones. Resume with the same options plus `--resume ck/latest.ckpt`.
+
+### Static models
+
+    build/pnam-train --static --dataset path/to/folder --output model.nam --checkpoint-dir ck \
+        --epochs 100 --batch-size 16 --crop-len 8192 --grid-sampling --steps-per-epoch 65
+
+The folder holds `input.wav` (or `sweep.wav`) and `target.wav`, the same audio before and after the device, at 48 kHz
+and sample-aligned (`--static-delay N` corrects a target that lags by N samples). An optional `config.json` gives
+`name` and `gear_*`. `--steps-per-epoch` of about `samples / (crop_len x batch_size)` makes an epoch one pass over the
+recording (65 for three minutes). The output is a standard NAM file: one width writes a WaveNet, several (default 3,8)
+a SlimmableContainer.
+
+Validation takes eight pieces spread over the recording, so its ESR is not directly comparable with a trainer that
+holds out the end. In one comparison with `nam-full` (one circuit, six seeds each, 100 epochs, scored on audio neither
+trained on) this trainer's ESR was 7 % lower at 8 channels and 2 % higher at 3 channels.
 
 ### Progress for other programs
 
@@ -121,7 +139,7 @@ Passing any of these options is an error:
 Also missing (no option involved):
 
 - the GPU hang watchdog;
-- datasets without knobs; `outputs.npy` types other than float32; WAV encodings other than PCM 16/24/32 and float.
+- knob-less datasets in the parametric layout (use `--static`); `outputs.npy` types other than float32; WAV encodings other than PCM 16/24/32 and float.
 
 ## Differences from param_train.py
 

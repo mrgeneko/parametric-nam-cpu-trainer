@@ -202,7 +202,7 @@ Options parseOptions(const std::vector<std::string>& args) {
 	require(!o.dataset.empty(), "--dataset is required");
 	if (o.staticMode) {
 		if (!o.widthsGiven) o.widths = {3, 8};
-		// measured on an ACM capture against the official trainer (3 seeds each): a constant output scale of 0.01 is
+		// measured on a static capture against the official trainer (3 seeds each): a constant output scale of 0.01 is
 		// what closes the gap at width 3; the other values were the best of the ones tried
 		if (!seen.count("--lr")) o.lr = 4e-3;
 		if (!seen.count("--film-lr-mult")) o.filmLrMult = 1.0;

@@ -169,7 +169,6 @@ Also missing (no option involved):
 - `--resume` of a spectral-norm run needs `--spectral-norm`, and the reverse is refused too.
 - `--device auto` means CPU here (param_train refuses to fall back to the CPU).
 - The duplicate-output warning checks up to 20 evenly spaced rows, not a random 20.
-- `.schx` input levels are read with a simple tag scan, not an XML parser.
 - Exported JSON has the same fields and values, but numbers may be formatted differently.
 - Console messages are shorter.
 

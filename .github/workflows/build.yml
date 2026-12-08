@@ -43,6 +43,7 @@ jobs:
             if [ -f "build/$exe.exe" ]; then cp "build/$exe.exe" "$name/"; else cp "build/$exe" "$name/"; fi
           done
           "$name"/pnam-train --help > /dev/null
+          "$name"/pnam-train --version
           if [ "${{ runner.os }}" = Windows ]; then cmake -E tar cf "$name.zip" --format=zip "$name"; else tar czf "$name.tar.gz" "$name"; fi
       - uses: actions/upload-artifact@v4
         with:

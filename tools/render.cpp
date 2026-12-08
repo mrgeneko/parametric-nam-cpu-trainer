@@ -10,8 +10,13 @@
 #include "audio_io.h"
 #include "engine.h"
 #include "export.h"
+#include "pnam_version.h"
 
 int main(int argc, char** argv) {
+	if (argc == 2 && std::string(argv[1]) == "--version") {
+		std::puts("pnam-render " PNAM_VERSION);
+		return 0;
+	}
 	try {
 		if (argc < 4) {
 			std::fprintf(stderr, "usage: pnam-render MODEL.param.nam IN.wav OUT.wav [--tier WIDTH] [--params v1,v2,..]\n");

@@ -310,7 +310,8 @@ std::string usageText() {
 	       "Own:\n"
 	       "  --progress json   also write progress to stdout, one JSON object per line\n"
 	       "  to stop early: touch CHECKPOINT_DIR/STOP, Ctrl-C or SIGTERM (finishes the epoch, keeps the best; twice kills)\n"
-	       "  --threads N   worker threads (default: all logical CPUs)\n";
+	       "  --threads N   worker threads (default: all logical CPUs)\n"
+	       "  --version     print the version and commit\n";
 }
 
 } // namespace pnam

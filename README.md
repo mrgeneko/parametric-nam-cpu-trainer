@@ -37,6 +37,9 @@ Platforms: macOS arm64 (NEON), Linux x86-64 (AVX2) and Windows x86-64 pass the t
 extensions). Windows has only been run by the automated tests, and paths with non-ASCII characters are untested there.
 Little-endian hosts only. `-DPNAM_STATIC=ON` links the runtime into the binaries (Linux, Windows).
 
+`pnam-train --version` prints the version and the commit it was built from (`-dirty`: with local changes); please
+include it in bug reports.
+
 ## Use
 
     build/pnam-train --dataset path/to/dataset --output model.param.nam --checkpoint-dir ck \
@@ -59,14 +62,17 @@ middle ones. Resume with the same options plus `--resume ck/latest.ckpt`.
         --epochs 100 --batch-size 16 --crop-len 8192 --grid-sampling --steps-per-epoch 65
 
 The folder holds `input.wav` (or `sweep.wav`) and `target.wav`, the same audio before and after the device, at 48 kHz
-and sample-aligned (`--static-delay N` corrects a target that lags by N samples). An optional `config.json` gives
-`name` and `gear_*`. `--steps-per-epoch` of about `samples / (crop_len x batch_size)` makes an epoch one pass over the
+and sample-aligned (`--static-delay N` corrects a target that lags by N samples). The trainer estimates the delay from
+the two files and warns, with a value to try, if the target leads by more than 8 samples or lags by more than 32. It
+never shifts anything by itself: a microphone distance or a filter can be a real part of the device. An optional
+`config.json` gives `name` and `gear_*`. `--steps-per-epoch` of about `samples / (crop_len x batch_size)` makes an epoch one pass over the
 recording (65 for three minutes). The output is a standard NAM file: one width writes a WaveNet, several (default 3,8)
 a SlimmableContainer.
 
 Validation takes eight pieces spread over the recording, so its ESR is not directly comparable with a trainer that
 holds out the end. In one comparison with `nam-full` (one circuit, six seeds each, 100 epochs, scored on audio neither
-trained on) this trainer's ESR was 7 % lower at 8 channels and 2 % higher at 3 channels.
+trained on) the two were on par: ESR 0.0090 here against 0.0096 at 8 channels, and 0.0326 against 0.0320 at 3 channels.
+Other circuits have not been compared.
 
 ### Progress for other programs
 

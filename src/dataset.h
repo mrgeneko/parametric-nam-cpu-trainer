@@ -29,6 +29,7 @@ public:
 	int numParams() const { return static_cast<int>(paramNames.size()); }
 	long numCombos() const { return nCombos_; }
 	long cropLen() const { return crop_; }
+	long lead() const { return lead_; }
 	const float* knobs(long combo) const { return knobs_.empty() ? nullptr : &knobs_[combo * paramNames.size()]; }
 	std::vector<double> knobValues(long combo) const { // as written in params.csv
 		const auto from = values_.begin() + combo * static_cast<long>(paramNames.size());
@@ -45,6 +46,7 @@ public:
 
 private:
 	long crop_, nCombos_ = 0;
+	long lead_ = 0; // static: input history before each crop (0 matches param_train.py)
 	std::vector<float> knobs_, loaded_;
 	std::vector<double> values_;
 	std::unique_ptr<MappedFile> map_;

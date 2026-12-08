@@ -20,8 +20,10 @@ namespace pnam {
 // batch of B segments of length T
 struct Batch {
 	int B = 0;
-	long T = 0;
-	std::vector<float> audio, target, knobs; // [B*T], [B*T], [B*P]
+	long T = 0;    // scored samples per example
+	long lead = 0; // input samples before them, so the first scored output has its full history
+	std::vector<float> audio, target, knobs; // [B*(lead+T)], [B*T], [B*P]
+	const float* input(long e) const { return &audio[e * (lead + T)]; }
 };
 
 struct EvalResult {

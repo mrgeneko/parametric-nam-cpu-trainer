@@ -131,8 +131,9 @@ struct Run {
 		Batch b;
 		b.B = B;
 		b.T = ds->cropLen();
-		b.audio.assign(static_cast<size_t>(B) * b.T, 0.f);
-		b.target = b.audio;
+		b.lead = ds->lead();
+		b.audio.assign(static_cast<size_t>(B) * (b.lead + b.T), 0.f);
+		b.target.assign(static_cast<size_t>(B) * b.T, 0.f);
 		b.knobs.assign(static_cast<size_t>(B) * ds->numParams(), 0.f);
 		return b;
 	}

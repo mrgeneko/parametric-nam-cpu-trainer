@@ -54,7 +54,7 @@ Dataset::Dataset(const std::string& dir, long cropLen, double holdoutFrac, bool 
 
 	const std::string npy = join("outputs.npy");
 	if (!std::filesystem::exists(npy))
-		throw std::runtime_error("outputs.npy not found. Run first:\n  python gen_dataset_from_input_level_file.py --combine " + dir);
+		throw std::runtime_error("outputs.npy not found in " + dir + ": generate the dataset first (one row per knob setting)");
 	NpyHeader h;
 	if (mmap) {
 		map_ = std::make_unique<MappedFile>(npy);

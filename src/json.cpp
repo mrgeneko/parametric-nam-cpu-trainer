@@ -108,8 +108,8 @@ void dumpValue(const Json& j, std::string& o) {
 }
 
 struct Parser {
-	const char* p;
-	const char* end;
+	const char* p = nullptr;
+	const char* end = nullptr;
 	int depth = 0;
 	[[noreturn]] void fail(const char* what) { throw std::runtime_error(std::string("JSON parse error: ") + what); }
 	void ws() {

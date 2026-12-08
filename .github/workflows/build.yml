@@ -1,0 +1,66 @@
+name: build
+on:
+  push:
+    branches: [main, release-builds]
+    tags: ['v*']
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-22.04, args: "-DCMAKE_C_COMPILER=gcc-12 -DCMAKE_CXX_COMPILER=g++-12" }
+          - { name: macos-arm64, os: macos-14, args: "-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0" }
+          - { name: windows-x86_64, os: windows-2022, args: "-G Ninja" }
+    defaults:
+      run:
+        shell: ${{ matrix.os == 'windows-2022' && 'msys2 {0}' || 'bash' }}
+    steps:
+      - uses: actions/checkout@v4
+      # Clang on Windows: MinGW GCC can misalign AVX values on the stack (GCC bug 54412)
+      - if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          install: >-
+            mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ninja
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPNAM_NATIVE=OFF -DPNAM_STATIC=ON ${{ matrix.args }}
+      - run: cmake --build build -j 4
+      - run: ctest --test-dir build --output-on-failure
+      - name: package
+        run: |
+          name=pnam-train-${{ matrix.name }}
+          mkdir "$name"
+          cp LICENSE THIRD_PARTY_NOTICES.md README.md "$name/"
+          for exe in pnam-train pnam-render; do
+            if [ -f "build/$exe.exe" ]; then cp "build/$exe.exe" "$name/"; else cp "build/$exe" "$name/"; fi
+          done
+          "$name"/pnam-train --help > /dev/null
+          if [ "${{ runner.os }}" = Windows ]; then cmake -E tar cf "$name.zip" --format=zip "$name"; else tar czf "$name.tar.gz" "$name"; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pnam-train-${{ matrix.name }}
+          path: |
+            pnam-train-*.zip
+            pnam-train-*.tar.gz
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" pnam-train-* --repo "$GITHUB_REPOSITORY" --draft --title "$GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

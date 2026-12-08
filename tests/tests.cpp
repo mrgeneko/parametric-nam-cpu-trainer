@@ -271,7 +271,10 @@ static void testSchedule() {
 
 static std::string toyDataset() {
 	const std::string dir = work + "/toy";
-	const std::string cmd = "\"" + toyTool + "\" \"" + dir + "\"";
+	std::string cmd = "\"" + toyTool + "\" \"" + dir + "\"";
+#ifdef _WIN32
+	cmd = "\"" + cmd + "\""; // cmd.exe strips the outer pair
+#endif
 	if (std::system(cmd.c_str()) != 0) throw std::runtime_error("toy dataset tool failed");
 	return dir;
 }

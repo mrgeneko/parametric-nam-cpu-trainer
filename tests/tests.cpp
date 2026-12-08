@@ -700,6 +700,7 @@ static void testFeatureRuns() {
 		std::vector<std::string> guard;
 		std::istringstream log(readFile(logPath));
 		for (std::string line; std::getline(log, line);) {
+			if (!line.empty() && line.back() == '\r') line.pop_back(); // stderr is in text mode on Windows
 			const size_t at = line.find_first_not_of(' ');
 			if (at != std::string::npos && (line.compare(at, 9, "[rollback") == 0 || line.compare(at, 7, "[guard]") == 0))
 				guard.push_back(line.substr(at));

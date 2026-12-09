@@ -18,10 +18,16 @@ namespace {
 
 bool isTruthy(const Json* j) { return j && !j->isNull() && !(j->type == Json::String && j->str.empty()); }
 
-// volts that a digital 1.0 maps to at the circuit input, from the circuit recorded in config.json; 0 = unknown
-double inputV0dbfs(const Json* input_level_file) {
-	if (!isTruthy(input_level_file) || input_level_file->type != Json::String) return 0;
-	std::filesystem::path path(input_level_file->str);
+// The circuit file recorded in config.json: "schx" (what parametric-nam writes), or "input_level_file" (v0.1.0 name)
+const Json* inputLevelFile(const Json& config) {
+	const Json* p = config.find("schx");
+	return isTruthy(p) ? p : config.find("input_level_file");
+}
+
+// volts that a digital 1.0 maps to at the circuit input, from the circuit file; 0 = unknown
+double inputV0dbfs(const Json* circuit) {
+	if (!isTruthy(circuit) || circuit->type != Json::String) return 0;
+	std::filesystem::path path(circuit->str);
 	std::string ext = path.extension().string();
 	std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
 	try {
@@ -59,7 +65,7 @@ Json exportNam(Engine& engine, const std::vector<std::vector<float>>& weights, c
 
 	Json inputLevel;
 	if (const Json* o = config.find("input_level_dbu"); o && !o->isNull()) inputLevel = Json(o->asNumber());
-	else if (const double v = inputV0dbfs(config.find("input_level_file")); v != 0)
+	else if (const double v = inputV0dbfs(inputLevelFile(config)); v != 0)
 		inputLevel = Json(20.0 * std::log10((v / std::sqrt(2.0)) / 0.7746));
 
 	const Json* paramMap = config.find("param_map");
@@ -299,7 +305,7 @@ Json exportStaticNam(Engine& engine, const std::vector<std::vector<float>>& weig
 
 	Json inputLevel;
 	if (const Json* o = config.find("input_level_dbu"); o && !o->isNull()) inputLevel = Json(o->asNumber());
-	else if (const double v = inputV0dbfs(config.find("input_level_file")); v != 0)
+	else if (const double v = inputV0dbfs(inputLevelFile(config)); v != 0)
 		inputLevel = Json(20.0 * std::log10((v / std::sqrt(2.0)) / 0.7746));
 
 	const std::vector<float> clip(input.begin(), input.begin() + std::min<size_t>(input.size(), sampleRate * 10));

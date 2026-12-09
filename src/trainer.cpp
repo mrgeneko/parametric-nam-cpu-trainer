@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <set>
 #include <stdexcept>
 #include <thread>
 
@@ -380,6 +381,38 @@ int train(Options options) {
 	if (!opt.checkpointDir.empty()) {
 		fs::create_directories(opt.checkpointDir);
 		if (logCsv.empty()) logCsv = run.inCkptDir("metrics.csv");
+		// Export the validation split and its fixed window starts so other trainers can reproduce them.
+		Json splitJson = Json::object();
+		splitJson.set("seed", Json(static_cast<long>(opt.seed)));
+		splitJson.set("crop_len", Json(static_cast<long>(opt.cropLen)));
+		splitJson.set("val_passes", Json(static_cast<long>(opt.valPasses)));
+		splitJson.set("signal_length", Json(static_cast<long>(ds.signalLength())));
+		splitJson.set("train_samples", Json(static_cast<long>(run.trainIdx.size())));
+		splitJson.set("val_samples", Json(static_cast<long>(run.valIdx.size())));
+		std::set<long> valCombos;
+		for (long v : run.valIdx) valCombos.insert(v % nCombos);
+		Json combos = Json::array();
+		for (long c : valCombos) {
+			Json e = Json::object();
+			e.set("combo", Json(c));
+			Json knobs = Json::array();
+			for (int p = 0; p < ds.numParams(); p++) knobs.push(Json(static_cast<double>(ds.knobs(c)[p])));
+			e.set("knobs", knobs);
+			Json starts = Json::array();
+			for (long pass = 0; pass < opt.valPasses; pass++)
+				starts.push(Json(static_cast<long>(run.windows->start(c, static_cast<int>(pass)))));
+			e.set("starts", starts);
+			combos.push(e);
+		}
+		splitJson.set("val_combos", combos);
+		Json holdoutJson = Json::array();
+		for (const auto& h : ds.holdoutBlocks()) holdoutJson.push(Json::array().push(Json(h.first)).push(Json(h.second)));
+		splitJson.set("holdout_blocks", holdoutJson);
+		Json gapJson = Json::array();
+		for (const auto& g : ds.trainGaps()) gapJson.push(Json::array().push(Json(g.first)).push(Json(g.second)));
+		splitJson.set("train_gaps", gapJson);
+		std::ofstream splitOut(run.inCkptDir("val_split.json"));
+		splitOut << splitJson.dump() << "\n";
 	}
 	if (const auto parent = fs::path(opt.output).parent_path(); !parent.empty() && !fs::is_directory(parent))
 		throw std::runtime_error("output directory does not exist: " + parent.string());

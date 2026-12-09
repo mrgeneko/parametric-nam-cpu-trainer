@@ -38,6 +38,7 @@ public:
 	const float* output(long combo) const { return outputs_ + static_cast<size_t>(combo) * outLen_; }
 	long signalLength() const;          // usable samples: min(input, output row)
 	const std::vector<std::pair<long, long>>& holdoutBlocks() const { return holdout_; }
+	const std::vector<std::pair<long, long>>& trainGaps() const { return gaps_; }
 	long drawTrainStart(NumpyRng& rng) const;
 	// non-overlapping crop starts tiling each gap between holdout blocks from its first sample (the official trainer's segments)
 	std::vector<long> gridStarts() const;
